@@ -1,0 +1,66 @@
+name: Build Windows Desktop App
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build Windows GUI executable (PyInstaller)
+        run: |
+          python -m PyInstaller `
+            --noconfirm `
+            --clean `
+            --windowed `
+            --name DocxFormatter `
+            --collect-submodules docx_formatter `
+            --hidden-import win32com.client `
+            --hidden-import pythoncom `
+            --hidden-import pywintypes `
+            --hidden-import fitz `
+            app.py
+          Copy-Item README.md dist\DocxFormatter\README.md
+
+      - name: Verify executable exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\DocxFormatter\DocxFormatter.exe")) {
+            Write-Error "DocxFormatter.exe was not generated!"
+            exit 1
+          }
+          Get-ChildItem dist\DocxFormatter | Select-Object Name, Length
+
+      - name: Upload Windows package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocxFormatter-windows-x64
+          path: dist/DocxFormatter
+          if-no-files-found: error
+          retention-days: 30

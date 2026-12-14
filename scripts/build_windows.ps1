@@ -27,8 +27,11 @@ Write-Host "[4/4] Packaging Windows GUI executable via PyInstaller..." -Foregrou
     --clean `
     --windowed `
     --name "DocxFormatter" `
+    --collect-submodules "docx_formatter" `
     --hidden-import "win32com.client" `
     --hidden-import "pythoncom" `
+    --hidden-import "pywintypes" `
+    --hidden-import "fitz" `
     app.py
 
 Write-Host ""
