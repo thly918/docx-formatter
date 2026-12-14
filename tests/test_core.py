@@ -1,0 +1,246 @@
+"""Unit and golden-file integration tests for docx_formatter core engine."""
+
+from __future__ import annotations
+
+import io
+import json
+import py_compile
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from docx_formatter.cli import main as cli_main
+from docx_formatter.core import (
+    FormatOptions,
+    Role,
+    TemplateStore,
+    build_mapping_plan,
+    lint_document,
+    profile_template,
+    rebuild_document,
+)
+from docx_formatter.core.xml_utils import R_NS, W_NS, get_text, w_tag
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+GOLDEN_TEMPLATE = Path(
+    "/root/.t3/userdata/attachments/"
+    "7ab9a850-a851-4014-8773-a6ca3a9e4bcd-08e104fa-a7da-451a-8560-9881756b0ecf-docx.docx"
+)
+GOLDEN_TARGET = Path(
+    "/root/.t3/userdata/attachments/"
+    "7ab9a850-a851-4014-8773-a6ca3a9e4bcd-7fe59935-d1d3-4c58-b256-b982caf10d9a-docx.docx"
+)
+
+
+def _make_minimal_docx(path: Path, body_xml: str, styles_xml: str, numbering_xml: str) -> None:
+    """Create a minimal valid .docx archive for self-contained unit testing."""
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+        '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+        '</Types>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        '</Relationships>'
+    )
+    doc_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+        '</Relationships>'
+    )
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:document xmlns:w="{W_NS}" xmlns:r="{R_NS}">'
+        f'<w:body>{body_xml}'
+        '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1152" w:right="1296" w:bottom="1152" w:left="1296"/></w:sectPr>'
+        '</w:body></w:document>'
+    )
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("word/_rels/document.xml.rels", doc_rels)
+        zf.writestr("word/document.xml", document_xml)
+        zf.writestr("word/styles.xml", styles_xml)
+        zf.writestr("word/numbering.xml", numbering_xml)
+
+
+_SYNTH_STYLES = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    f'<w:styles xmlns:w="{W_NS}">'
+    '<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>'
+    '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>'
+    '<w:style w:type="paragraph" w:styleId="BodyText"><w:name w:val="Body Text"/><w:basedOn w:val="Normal"/></w:style>'
+    '<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/><w:pPr><w:numPr><w:numId w:val="3"/></w:numPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
+    '<w:style w:type="paragraph" w:styleId="H2"><w:name w:val="heading 2"/><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="3"/></w:numPr><w:outlineLvl w:val="1"/></w:pPr></w:style>'
+    '<w:style w:type="table" w:styleId="Table"><w:name w:val="Table"/><w:rPr><w:sz w:val="24"/></w:rPr></w:style>'
+    '<w:style w:type="paragraph" w:styleId="TableCaption"><w:name w:val="Table Caption"/></w:style>'
+    '<w:style w:type="paragraph" w:styleId="Bib"><w:name w:val="Bibliography"/></w:style>'
+    '</w:styles>'
+)
+
+_SYNTH_NUMBERING = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    f'<w:numbering xmlns:w="{W_NS}">'
+    '<w:abstractNum w:abstractNumId="4">'
+    '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="H1"/><w:lvlText w:val="%1"/><w:pPr><w:ind w:left="0" w:firstLine="0"/></w:pPr></w:lvl>'
+    '<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="H2"/><w:lvlText w:val="%1.%2"/><w:pPr><w:ind w:left="0" w:firstLine="0"/></w:pPr></w:lvl>'
+    '</w:abstractNum>'
+    '<w:abstractNum w:abstractNumId="2">'
+    '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="0" w:firstLine="851"/></w:pPr></w:lvl>'
+    '</w:abstractNum>'
+    '<w:num w:numId="3"><w:abstractNumId w:val="4"/></w:num>'
+    '<w:num w:numId="7"><w:abstractNumId w:val="2"/></w:num>'
+    '</w:numbering>'
+)
+
+
+class TestSyntheticPipeline(unittest.TestCase):
+    """Self-contained tests verifying profiling, mapping overrides, rebuilding, store, and CLI."""
+
+    def test_synthetic_end_to_end_and_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            tpl_path = td / "tpl.docx"
+            tgt_path = td / "tgt.docx"
+            out_path = td / "out.docx"
+
+            tpl_body = (
+                '<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>示例标题</w:t></w:r></w:p>'
+                '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>示例列表</w:t></w:r></w:p>'
+            )
+            tgt_body = (
+                '<w:p><w:pPr><w:pStyle w:val="H1"/><w:rPr><w:sz w:val="28"/></w:rPr></w:pPr><w:r><w:t>1.1 重复编号测试</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>普通正文含</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>局部加粗</w:t></w:r><w:r><w:t>内容。</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>（一）第一条建议；</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>（二）第二条建议。</w:t></w:r></w:p>'
+                '<w:p><w:pPr><w:jc w:val="center"/><w:keepNext/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>表 1-1 示例表</w:t></w:r></w:p>'
+                '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>列1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列2</w:t></w:r></w:p></w:tc></w:tr>'
+                '<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+                '<w:p><w:pPr><w:ind w:left="400" w:hanging="400"/></w:pPr><w:r><w:t>[1] 参考文献条目示例。</w:t></w:r></w:p>'
+                '<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>附录</w:t></w:r></w:p>'
+            )
+            _make_minimal_docx(tpl_path, tpl_body, _SYNTH_STYLES, _SYNTH_NUMBERING)
+            _make_minimal_docx(tgt_path, tgt_body, _SYNTH_STYLES, _SYNTH_NUMBERING)
+
+            prof = profile_template(str(tpl_path), name="测试模板")
+            self.assertEqual(prof.heading_styles.get(1), "H1")
+            self.assertEqual(prof.ordered_list_num_id, "7")
+            self.assertTrue(prof.list_second_line_flush["ordered"]["second_line_flush"])
+
+            plan = build_mapping_plan(prof, str(tgt_path), FormatOptions())
+            # Override first manual list item back to BODY to test single-element override
+            plan.set_element_override(2, Role.BODY)
+
+            res = rebuild_document(plan, str(out_path))
+            self.assertEqual(res.lint_issues, [])
+            self.assertEqual(res.stats["double_numbers_stripped"], 1)
+            self.assertEqual(res.stats["lists_formatted"], 1)
+            self.assertEqual(res.stats["tables_formatted"], 1)
+            self.assertEqual(res.stats["bibliography_formatted"], 1)
+            self.assertEqual(res.stats["unnumbered_headings_formatted"], 1)
+
+            # Inspect output XML for inline bold preservation & stripped prefix
+            with zipfile.ZipFile(out_path) as zf:
+                root = ET.fromstring(zf.read("word/document.xml"))
+                body = root.find(w_tag("body"))
+                assert body is not None
+                paras = body.findall(w_tag("p"))
+                self.assertEqual(get_text(paras[0]), "重复编号测试")
+                # Verify local bold survived inside body paragraph
+                bold_runs = [r for r in paras[1].findall(w_tag("r")) if r.find(f"{w_tag('rPr')}/{w_tag('b')}") is not None]
+                self.assertEqual(len(bold_runs), 1)
+                self.assertEqual(get_text(bold_runs[0]), "局部加粗")
+
+            # Test TemplateStore persistence
+            store = TemplateStore(td / "store")
+            saved = store.add_template(tpl_path, name="持久化模板")
+            self.assertEqual(len(store.list_templates()), 1)
+            self.assertIsNotNone(store.get_template(saved.template_id))
+            self.assertTrue(store.delete_template(saved.template_id))
+            self.assertEqual(len(store.list_templates()), 0)
+
+            # Test CLI format subcommand
+            cli_out = td / "cli_out.docx"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["format", str(tpl_path), str(tgt_path), "-o", str(cli_out), "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["lint_issues"], [])
+            self.assertTrue(cli_out.is_file())
+
+    def test_all_python_modules_compile(self) -> None:
+        """Ensure all engine + PySide6 UI modules have valid Python syntax."""
+        py_files = list((PROJECT_ROOT / "docx_formatter").rglob("*.py")) + [PROJECT_ROOT / "app.py"]
+        self.assertGreaterEqual(len(py_files), 12)
+        for pyf in py_files:
+            py_compile.compile(str(pyf), doraise=True)
+
+
+@unittest.skipUnless(
+    GOLDEN_TEMPLATE.is_file() and GOLDEN_TARGET.is_file(),
+    "Golden test documents not present on this machine",
+)
+class TestGoldenDocuments(unittest.TestCase):
+    """End-to-end validation on the user's real template and OT research report."""
+
+    def test_golden_template_and_report(self) -> None:
+        prof = profile_template(str(GOLDEN_TEMPLATE), name="昆船标准模板")
+        self.assertTrue(prof.has_cover)
+        self.assertTrue(prof.cover_has_logo)
+        self.assertTrue(prof.heading_numbering["all_flush_left"])
+        self.assertTrue(prof.list_second_line_flush["ordered"]["second_line_flush"])
+        self.assertTrue(prof.list_second_line_flush["unordered"]["second_line_flush"])
+        self.assertEqual(prof.heading_styles, {1: "10", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6"})
+
+        # Original report should trigger multiple lint warnings against template
+        before_issues = lint_document(str(GOLDEN_TARGET), prof)
+        before_codes = {i.code for i in before_issues}
+        self.assertIn("HEADING_NUM_INDENT", before_codes)
+        self.assertIn("COVER_TABLE_MISSING", before_codes)
+        self.assertIn("DOUBLE_HEADING_NUMBER", before_codes)
+        self.assertIn("HEADING_MARK_SZ_OVERRIDE", before_codes)
+        self.assertIn("UNSTYLED_TABLES", before_codes)
+        self.assertIn("NEGATIVE_FIGURE_INDENT", before_codes)
+
+        plan = build_mapping_plan(prof, str(GOLDEN_TARGET), FormatOptions())
+        self.assertEqual(plan.cover_slots.classification, "通用")
+        self.assertEqual(plan.cover_slots.organization, "云南昆船设计研究院有限公司")
+        self.assertEqual(len(plan.cover_slots.title_lines), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "formatted_report.docx"
+            result = rebuild_document(plan, str(out_path))
+            self.assertEqual(result.lint_issues, [])
+            self.assertEqual(result.stats["headings_formatted"], 53)
+            self.assertEqual(result.stats["unnumbered_headings_formatted"], 3)
+            self.assertEqual(result.stats["double_numbers_stripped"], 1)
+            self.assertEqual(result.stats["lists_formatted"], 6)
+            self.assertEqual(result.stats["tables_formatted"], 28)
+            self.assertEqual(result.stats["figures_formatted"], 4)
+            self.assertEqual(result.stats["bibliography_formatted"], 239)
+            self.assertEqual(result.stats["sections_preserved"], 7)
+            self.assertEqual(result.stats["media_copied"], 4)
+            self.assertEqual(result.stats["hyperlinks_remapped"], 155)
+
+            with zipfile.ZipFile(out_path) as zf:
+                root = ET.fromstring(zf.read("word/document.xml"))
+                self.assertEqual(len(root.findall(f".//{w_tag('bookmarkStart')}")), 239)
+                self.assertEqual(len(root.findall(f".//{w_tag('drawing')}")), 5)
+                self.assertEqual(len(root.findall(f".//{w_tag('hyperlink')}")), 607)
+
+
+if __name__ == "__main__":
+    unittest.main()

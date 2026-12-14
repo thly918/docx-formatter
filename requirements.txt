@@ -1,0 +1,8 @@
+# Core engine uses Python standard library only (zero external runtime dependencies).
+# Desktop GUI & Windows preview dependencies:
+PySide6>=6.6.0
+PyMuPDF>=1.24.0
+pywin32>=306; sys_platform == "win32"
+
+# Packaging (Windows .exe):
+# pyinstaller>=6.5.0
