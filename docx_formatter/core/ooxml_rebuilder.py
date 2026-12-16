@@ -559,6 +559,316 @@ def _format_table(
                 )
 
 
+# ---------------------------------------------------------------------------
+# Table of contents (目录)
+# ---------------------------------------------------------------------------
+
+_TOC_ROLES = (Role.TOC_TITLE, Role.TOC_ENTRY)
+_TOC_INSTR = ' TOC \\o "1-3" \\h \\z \\u '
+_DEFAULT_TOC_TITLE = "目 录"
+_CN_DIGITS = "零一二三四五六七八九"
+
+
+def _style_by_name(styles_root: ET.Element, name: str) -> Optional[ET.Element]:
+    target = name.lower()
+    for st in styles_root.findall(w_tag("style")):
+        if st.get(w_tag("type")) != "paragraph":
+            continue
+        n_el = st.find(w_tag("name"))
+        if n_el is not None and (n_el.get(w_tag("val")) or "").lower() == target:
+            return st
+    return None
+
+
+def _unique_style_id(styles_root: ET.Element, preferred: str) -> str:
+    used = {st.get(w_tag("styleId")) for st in styles_root.findall(w_tag("style"))}
+    if preferred not in used:
+        return preferred
+    n = 1
+    while f"DF{preferred}{n}" in used:
+        n += 1
+    return f"DF{preferred}{n}"
+
+
+def _make_para_style(
+    style_id: str,
+    name: str,
+    based_on: str,
+    *,
+    ppr_children: List[ET.Element],
+    rpr_children: List[ET.Element],
+    qformat: bool = False,
+) -> ET.Element:
+    st = ET.Element(w_tag("style"), {w_tag("type"): "paragraph", w_tag("styleId"): style_id})
+    ET.SubElement(st, w_tag("name"), {w_tag("val"): name})
+    ET.SubElement(st, w_tag("basedOn"), {w_tag("val"): based_on})
+    ET.SubElement(st, w_tag("next"), {w_tag("val"): based_on})
+    ET.SubElement(st, w_tag("uiPriority"), {w_tag("val"): "39"})
+    ET.SubElement(st, w_tag("unhideWhenUsed"))
+    if qformat:
+        ET.SubElement(st, w_tag("qFormat"))
+    ppr = ET.SubElement(st, w_tag("pPr"))
+    ppr.extend(ppr_children)
+    rpr = ET.SubElement(st, w_tag("rPr"))
+    rpr.extend(rpr_children)
+    return st
+
+
+def _el(tag: str, **attrs: str) -> ET.Element:
+    return ET.Element(w_tag(tag), {w_tag(k): v for k, v in attrs.items()})
+
+
+def _toc_text_width(sect_pr: ET.Element) -> int:
+    """Usable text width (twips) for right-aligned TOC page numbers."""
+    pg_sz = sect_pr.find(w_tag("pgSz"))
+    pg_mar = sect_pr.find(w_tag("pgMar"))
+
+    def _iv(el: Optional[ET.Element], attr: str, default: int) -> int:
+        try:
+            return int(el.get(w_tag(attr)) or default) if el is not None else default
+        except ValueError:
+            return default
+
+    width = _iv(pg_sz, "w", 11906)
+    if pg_sz is not None and pg_sz.get(w_tag("orient")) == "landscape":
+        width = min(width, _iv(pg_sz, "h", 16838))
+    usable = width - _iv(pg_mar, "left", 1800) - _iv(pg_mar, "right", 1800) - _iv(pg_mar, "gutter", 0)
+    return max(usable, 4000)
+
+
+def _ensure_toc_styles(
+    styles_root: ET.Element,
+    normal_sid: str,
+    text_width: int,
+) -> Tuple[str, Dict[int, str], bool]:
+    """Return (title_style_id, {level: toc_style_id}, template_defined).
+
+    If the template defines its own `toc 1`, the template's TOC styles win and are used as-is.
+    Otherwise the user-confirmed defaults are (re)defined in the output styles.xml:
+      - TOC Heading: 黑体 三号 加粗 居中 段前段后 12 磅，不编号、大纲级别=正文
+      - toc 1/2/3:   宋体 + Times New Roman 小四、1.5 倍行距、纯黑、点状前导符右对齐页码；
+                     目录 1 顶格加粗，目录 2 左缩进 1 字符，目录 3 左缩进 2 字符
+    """
+    tpl_toc1 = _style_by_name(styles_root, "toc 1")
+    template_defined = tpl_toc1 is not None
+    toc_sids: Dict[int, str] = {}
+
+    def _replace_or_new(name: str, preferred_id: str) -> str:
+        existing = _style_by_name(styles_root, name)
+        if existing is not None:
+            sid = existing.get(w_tag("styleId")) or preferred_id
+            styles_root.remove(existing)
+            return sid
+        return _unique_style_id(styles_root, preferred_id)
+
+    def _fonts(ea: str) -> ET.Element:
+        return _el("rFonts", ascii="Times New Roman", eastAsia=ea, hAnsi="Times New Roman", cs="Times New Roman")
+
+    if template_defined:
+        for lvl in (1, 2, 3):
+            st = _style_by_name(styles_root, f"toc {lvl}")
+            if st is not None:
+                toc_sids[lvl] = st.get(w_tag("styleId")) or ""
+    else:
+        for lvl in (1, 2, 3):
+            sid = _replace_or_new(f"toc {lvl}", f"TOC{lvl}")
+            tabs = _el("tabs")
+            tabs.append(_el("tab", val="right", leader="dot", pos=str(text_width)))
+            indent_chars = (lvl - 1) * 100
+            rpr: List[ET.Element] = [_fonts("宋体")]
+            if lvl == 1:
+                rpr += [_el("b"), _el("bCs")]
+            rpr += [_el("color", val="000000"), _el("sz", val="24"), _el("szCs", val="24")]
+            styles_root.append(
+                _make_para_style(
+                    sid,
+                    f"toc {lvl}",
+                    normal_sid,
+                    ppr_children=[
+                        tabs,
+                        _el("spacing", before="0", after="0", line="360", lineRule="auto"),
+                        _el(
+                            "ind",
+                            left=str(indent_chars * 24 // 10),
+                            leftChars=str(indent_chars),
+                            firstLine="0",
+                            firstLineChars="0",
+                        ),
+                        _el("jc", val="left"),
+                    ],
+                    rpr_children=rpr,
+                )
+            )
+            toc_sids[lvl] = sid
+
+    title_st = _style_by_name(styles_root, "TOC Heading")
+    if title_st is not None and template_defined:
+        title_sid = title_st.get(w_tag("styleId")) or ""
+    else:
+        title_sid = _replace_or_new("TOC Heading", "TOCHeading")
+        styles_root.append(
+            _make_para_style(
+                title_sid,
+                "TOC Heading",
+                normal_sid,
+                qformat=True,
+                ppr_children=[
+                    _el("keepNext"),
+                    _el("keepLines"),
+                    _el("spacing", before="240", after="240", line="240", lineRule="auto"),
+                    _el("ind", left="0", leftChars="0", firstLine="0", firstLineChars="0"),
+                    _el("jc", val="center"),
+                    _el("outlineLvl", val="9"),
+                ],
+                rpr_children=[
+                    _fonts("黑体"),
+                    _el("b"),
+                    _el("bCs"),
+                    _el("color", val="000000"),
+                    _el("sz", val="32"),
+                    _el("szCs", val="32"),
+                ],
+            )
+        )
+    return title_sid, toc_sids, template_defined
+
+
+def _format_number(value: int, num_fmt: str) -> str:
+    fmt = (num_fmt or "decimal").lower()
+    if fmt in ("chinesecounting", "chinesecountingthousand", "ideographtraditional") and 0 < value < 100:
+        tens, ones = divmod(value, 10)
+        if tens == 0:
+            return _CN_DIGITS[ones]
+        return ("" if tens == 1 else _CN_DIGITS[tens]) + "十" + (_CN_DIGITS[ones] if ones else "")
+    if fmt == "upperletter" and 0 < value <= 26:
+        return chr(ord("A") + value - 1)
+    if fmt == "lowerletter" and 0 < value <= 26:
+        return chr(ord("a") + value - 1)
+    return str(value)
+
+
+def _heading_number_text(profile: TemplateProfile, level: int, counters: List[int]) -> str:
+    """Render the template's automatic heading number (e.g. '2.1.3') for the cached TOC text."""
+    numbering = profile.heading_numbering or {}
+    if not numbering.get("enabled"):
+        return ""
+    levels = numbering.get("levels", {}) or {}
+    lvl_text = (levels.get(str(level), {}) or {}).get("lvlText") or ""
+    if not lvl_text:
+        return ""
+
+    def _sub(m: "re.Match[str]") -> str:
+        k = int(m.group(1))
+        fmt = (levels.get(str(k), {}) or {}).get("numFmt") or "decimal"
+        return _format_number(counters[k - 1] if 0 < k <= len(counters) else 0, fmt)
+
+    return re.sub(r"%(\d)", _sub, lvl_text).strip()
+
+
+def _add_bookmark(p: ET.Element, name: str, bm_id: str) -> None:
+    start = ET.Element(w_tag("bookmarkStart"), {w_tag("id"): bm_id, w_tag("name"): name})
+    insert_at = 1 if (len(p) and local_name(p[0].tag) == "pPr") else 0
+    p.insert(insert_at, start)
+    p.append(ET.Element(w_tag("bookmarkEnd"), {w_tag("id"): bm_id}))
+
+
+def _fld_run(fld_type: str) -> ET.Element:
+    r = ET.Element(w_tag("r"))
+    ET.SubElement(r, w_tag("fldChar"), {w_tag("fldCharType"): fld_type})
+    return r
+
+
+def _instr_run(instr: str) -> ET.Element:
+    r = ET.Element(w_tag("r"))
+    it = ET.SubElement(r, w_tag("instrText"))
+    it.text = instr
+    it.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    return r
+
+
+def _text_run(text: str) -> ET.Element:
+    r = ET.Element(w_tag("r"))
+    set_t_text(ET.SubElement(r, w_tag("t")), text)
+    return r
+
+
+def _build_toc_block(
+    title_text: str,
+    title_sid: str,
+    toc_sids: Dict[int, str],
+    entries: List[Tuple[int, str, str, str]],
+    text_width: int,
+    *,
+    page_break_before: bool,
+) -> List[ET.Element]:
+    """Build「目 录」title + a Word TOC field whose cached result lists `entries`.
+
+    entries: (level 1-3, number text, heading text, bookmark name). Cached page numbers are
+    left empty; they are filled by refresh_toc_page_numbers() or Word's「更新域」.
+    """
+    out: List[ET.Element] = []
+
+    title_p = ET.Element(w_tag("p"))
+    t_ppr = ET.SubElement(title_p, w_tag("pPr"))
+    ET.SubElement(t_ppr, w_tag("pStyle"), {w_tag("val"): title_sid})
+    if page_break_before:
+        ET.SubElement(t_ppr, w_tag("pageBreakBefore"))
+    np_el = ET.SubElement(t_ppr, w_tag("numPr"))
+    ET.SubElement(np_el, w_tag("ilvl"), {w_tag("val"): "0"})
+    ET.SubElement(np_el, w_tag("numId"), {w_tag("val"): "0"})
+    ET.SubElement(t_ppr, w_tag("outlineLvl"), {w_tag("val"): "9"})
+    title_p.append(_text_run(title_text))
+    out.append(title_p)
+
+    def _entry_ppr(p: ET.Element, lvl: int) -> None:
+        ppr = ET.SubElement(p, w_tag("pPr"))
+        sid = toc_sids.get(lvl) or toc_sids.get(1)
+        if sid:
+            ET.SubElement(ppr, w_tag("pStyle"), {w_tag("val"): sid})
+        tabs = ET.SubElement(ppr, w_tag("tabs"))
+        ET.SubElement(
+            tabs, w_tag("tab"), {w_tag("val"): "right", w_tag("leader"): "dot", w_tag("pos"): str(text_width)}
+        )
+
+    if not entries:
+        p = ET.Element(w_tag("p"))
+        _entry_ppr(p, 1)
+        p.extend([_fld_run("begin"), _instr_run(_TOC_INSTR), _fld_run("separate")])
+        p.append(_text_run("（未找到 1–3 级标题，请在 Word 中右键此处选择“更新域”）"))
+        p.append(_fld_run("end"))
+        out.append(p)
+        return out
+
+    for i, (lvl, num_text, text, bm_name) in enumerate(entries):
+        p = ET.Element(w_tag("p"))
+        _entry_ppr(p, lvl)
+        if i == 0:
+            p.extend([_fld_run("begin"), _instr_run(_TOC_INSTR), _fld_run("separate")])
+        link = ET.SubElement(p, w_tag("hyperlink"), {w_tag("anchor"): bm_name, w_tag("history"): "1"})
+        link.append(_text_run(f"{num_text} {text}" if num_text else text))
+        tab_r = ET.SubElement(link, w_tag("r"))
+        ET.SubElement(tab_r, w_tag("tab"))
+        link.extend(
+            [
+                _fld_run("begin"),
+                _instr_run(f" PAGEREF {bm_name} \\h "),
+                _fld_run("separate"),
+                _fld_run("end"),
+            ]
+        )
+        if i == len(entries) - 1:
+            p.append(_fld_run("end"))
+        out.append(p)
+    return out
+
+
+def _page_break_paragraph() -> ET.Element:
+    p = ET.Element(w_tag("p"))
+    r = ET.SubElement(p, w_tag("r"))
+    ET.SubElement(r, w_tag("br"), {w_tag("type"): "page"})
+    return p
+
+
 def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
     """Execute template-first OOXML reconstruction according to `plan`."""
     profile = plan.template_profile
@@ -756,6 +1066,58 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
         next_bm_id = [1000]
         next_docpr_id = [100]
 
+        # --- Table of contents planning ---
+        # A TOC inside a top-level content control (<w:sdt>) is not part of tgt_elements;
+        # remember the index of the next p/tbl so we can place the TOC at the same spot.
+        sdt_toc_node: Optional[ET.Element] = None
+        sdt_toc_anchor: Optional[int] = None
+        _pt_seen = 0
+        for c in list(tgt_body):
+            ln = local_name(c.tag)
+            if ln in ("p", "tbl"):
+                _pt_seen += 1
+            elif ln == "sdt" and sdt_toc_node is None:
+                instr = "".join(t.text or "" for t in c.iter(w_tag("instrText")))
+                if re.search(r"(?:^|\s)TOC(?:\s|$)", instr, re.IGNORECASE):
+                    sdt_toc_node = clone_el(c)
+                    sdt_toc_anchor = _pt_seen
+
+        toc_mode = options.toc_mode
+        has_toc_roles = any(r in _TOC_ROLES for _, r, _ in selected_pairs)
+        has_source_toc = has_toc_roles or sdt_toc_node is not None
+        generate_toc = (toc_mode == "rebuild" and has_source_toc) or toc_mode == "auto_insert"
+        toc_title_text = next(
+            (ei.text.strip() for ei, r, _ in selected_pairs if r == Role.TOC_TITLE and ei.text.strip()),
+            _DEFAULT_TOC_TITLE,
+        )
+        toc_emitted = False
+        toc_insert_index = -1
+        toc_split_sections = False
+        sdt_kept = False
+        toc_entries: List[Tuple[int, str, str, str]] = []
+        heading_counters = [0, 0, 0, 0, 0, 0]
+        restart_body_numbering = [False]
+
+        def _finish_sect_pr(sp: ET.Element) -> ET.Element:
+            # First body section after a separately numbered TOC section restarts at page 1
+            if restart_body_numbering[0]:
+                set_child_ordered(
+                    sp, w_tag("pgNumType"), SECTPR_ORDER, {w_tag("fmt"): "decimal", w_tag("start"): "1"}
+                )
+                restart_body_numbering[0] = False
+            return sp
+
+        def _register_toc_heading(p: ET.Element, level: int, number_text: str) -> None:
+            if not generate_toc or level > 3:
+                return
+            text = re.sub(r"\s+", " ", get_text(p).replace("\t", " ")).strip()
+            if not text:
+                return
+            bm_name = f"_Toc9{len(toc_entries) + 1:08d}"
+            _add_bookmark(p, bm_name, str(next_bm_id[0]))
+            next_bm_id[0] += 1
+            toc_entries.append((level, number_text, text, bm_name))
+
         # Rebuild each selected element into tpl_body
         after_heading = False
         active_ordered_num_id: Optional[str] = None
@@ -763,6 +1125,37 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
 
         for pos, (el_info, role, node) in enumerate(selected_pairs):
             _remap_element_ids(node, rid_remap, bm_remap, next_bm_id, next_docpr_id)
+
+            # Keep mode: re-insert a content-control TOC at its original position
+            if (
+                toc_mode == "keep"
+                and sdt_toc_node is not None
+                and not sdt_kept
+                and sdt_toc_anchor is not None
+                and el_info.body_index >= sdt_toc_anchor
+            ):
+                _remap_element_ids(sdt_toc_node, rid_remap, bm_remap, next_bm_id, next_docpr_id)
+                tpl_body.append(sdt_toc_node)
+                sdt_kept = True
+
+            # Generate mode: reserve the TOC position (filled after all headings are known)
+            if generate_toc and not toc_emitted:
+                at_source_toc = role in _TOC_ROLES or (
+                    sdt_toc_anchor is not None and el_info.body_index >= sdt_toc_anchor
+                )
+                at_auto_spot = not has_source_toc and role != Role.COVER
+                if at_source_toc or at_auto_spot:
+                    toc_emitted = True
+                    toc_insert_index = len(tpl_body)
+                    # Directly after the template cover: cover / TOC (Ⅰ, Ⅱ…) / body (1, 2…) sections
+                    toc_split_sections = bool(kept_cover_nodes) and toc_insert_index == len(kept_cover_nodes)
+                    if toc_split_sections:
+                        section_index += 2
+                        restart_body_numbering[0] = True
+
+            if role in _TOC_ROLES and toc_mode != "keep":
+                # Old TOC title / entries / field boundaries are replaced by the rebuilt TOC
+                continue
 
             if role not in _ORDERED_LIST_LEVEL:
                 active_ordered_num_id = None
@@ -778,7 +1171,7 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     orient=orient,
                     header_rid=target_header_rid,
                 )
-                sect_pPr.append(built_sp)
+                sect_pPr.append(_finish_sect_pr(built_sp))
                 tpl_body.append(sect_p)
                 section_index += 1
                 stats["sections_preserved"] += 1
@@ -832,6 +1225,10 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     color_counter=color_counter,
                     **_color_clean_kwargs(options, structural=True),
                 )
+                heading_counters[lvl - 1] += 1
+                for deeper in range(lvl, len(heading_counters)):
+                    heading_counters[deeper] = 0
+                _register_toc_heading(node, lvl, _heading_number_text(profile, lvl, heading_counters))
                 stats["headings_formatted"] += 1
                 after_heading = True
 
@@ -856,6 +1253,7 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     color_counter=color_counter,
                     **_color_clean_kwargs(options, structural=True),
                 )
+                _register_toc_heading(node, lvl, "")
                 stats["unnumbered_headings_formatted"] += 1
                 after_heading = True
 
@@ -1079,7 +1477,7 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     orient=attached_sect_orient,
                     header_rid=target_header_rid,
                 )
-                insert_ordered(pPr, built_sp, PPR_ORDER)
+                insert_ordered(pPr, _finish_sect_pr(built_sp), PPR_ORDER)
                 section_index += 1
                 stats["sections_preserved"] += 1
 
@@ -1092,7 +1490,90 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
             orient=tgt_final_orient if options.keep_landscape_sections else "portrait",
             header_rid=target_header_rid,
         )
-        tpl_body.append(final_sp)
+        tpl_body.append(_finish_sect_pr(final_sp))
+
+        # Content-control TOC located after the last paragraph (keep mode)
+        if toc_mode == "keep" and sdt_toc_node is not None and not sdt_kept:
+            _remap_element_ids(sdt_toc_node, rid_remap, bm_remap, next_bm_id, next_docpr_id)
+            tpl_body.insert(len(tpl_body) - 1, sdt_toc_node)
+
+        # Build and insert the rebuilt TOC now that every heading has a bookmark
+        out_styles_bytes: Optional[bytes] = None
+        if generate_toc:
+            if not toc_emitted:
+                toc_insert_index = len(tpl_body) - 1  # before the final sectPr
+            styles_bytes = z_tpl.read("word/styles.xml")
+            styles_ns = extract_ns_decls(styles_bytes)
+            register_ooxml_namespaces(extract_all_ns_decls(styles_bytes))
+            styles_root = ET.fromstring(styles_bytes)
+            text_width = _toc_text_width(template_sect_pr_copy)
+            title_sid, toc_sids, tpl_has_toc_styles = _ensure_toc_styles(
+                styles_root, profile.normal_style_id, text_width
+            )
+            out_styles_bytes = serialize_xml(styles_root, preserve_root_ns=styles_ns)
+
+            body_children = list(tpl_body)
+            prev_el = body_children[toc_insert_index - 1] if toc_insert_index > 0 else None
+            next_el = body_children[toc_insert_index] if toc_insert_index < len(body_children) else None
+            toc_block = _build_toc_block(
+                toc_title_text,
+                title_sid,
+                toc_sids,
+                toc_entries,
+                text_width,
+                page_break_before=(
+                    not toc_split_sections
+                    and prev_el is not None
+                    and not (local_name(prev_el.tag) == "p" and has_page_break(prev_el))
+                ),
+            )
+
+            if toc_split_sections:
+                # The cover's trailing page-break paragraph becomes the cover section break
+                if (
+                    prev_el is not None
+                    and local_name(prev_el.tag) == "p"
+                    and has_page_break(prev_el)
+                    and not get_text(prev_el).strip()
+                    and prev_el.find(f".//{w_tag('drawing')}") is None
+                ):
+                    tpl_body.remove(prev_el)
+                    toc_insert_index -= 1
+                cover_sect_p = ET.Element(w_tag("p"))
+                ET.SubElement(cover_sect_p, w_tag("pPr")).append(
+                    _build_sect_pr(
+                        template_sect_pr_copy, is_first_section=True, orient="portrait", header_rid=target_header_rid
+                    )
+                )
+                toc_sp = _build_sect_pr(
+                    template_sect_pr_copy, is_first_section=False, orient="portrait", header_rid=target_header_rid
+                )
+                remove_children(toc_sp, ["type"])
+                set_child_ordered(
+                    toc_sp, w_tag("pgNumType"), SECTPR_ORDER, {w_tag("fmt"): "upperRoman", w_tag("start"): "1"}
+                )
+                toc_sect_p = ET.Element(w_tag("p"))
+                ET.SubElement(toc_sect_p, w_tag("pPr")).append(toc_sp)
+                toc_block = [cover_sect_p] + toc_block + [toc_sect_p]
+                stats["sections_preserved"] += 2
+            elif next_el is not None and local_name(next_el.tag) == "p":
+                # Body continues on a new page (pageBreakBefore avoids an extra blank page
+                # when the next heading style already breaks the page)
+                n_ppr = get_or_create_pPr(next_el)
+                if n_ppr.find(w_tag("pageBreakBefore")) is None:
+                    insert_ordered(n_ppr, ET.Element(w_tag("pageBreakBefore")), PPR_ORDER)
+            elif next_el is not None and local_name(next_el.tag) == "tbl":
+                toc_block.append(_page_break_paragraph())
+
+            for offset, el in enumerate(toc_block):
+                tpl_body.insert(toc_insert_index + offset, el)
+
+            stats["toc_entries"] = len(toc_entries)
+            src_desc = "重建原文目录" if has_source_toc else "自动插入目录"
+            style_desc = "沿用模板目录样式" if tpl_has_toc_styles else "按默认规范补齐目录 1–3 级与目录标题样式"
+            fixes.append(f"已{src_desc}：{len(toc_entries)} 条 1–3 级标题，{style_desc}")
+            if toc_split_sections:
+                fixes.append("目录单独成节：目录页码为 Ⅰ、Ⅱ…，正文从第 1 页开始")
 
         stats["colors_cleaned"] = color_counter[0]
 
@@ -1130,10 +1611,24 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     z_out.writestr(fname, out_ct_bytes)
                 elif fname == "word/numbering.xml" and out_num_bytes is not None:
                     z_out.writestr(fname, out_num_bytes)
+                elif fname == "word/styles.xml" and out_styles_bytes is not None:
+                    z_out.writestr(fname, out_styles_bytes)
                 else:
                     z_out.writestr(fname, z_tpl.read(fname))
             for extra_name, extra_data in extra_zip_files.items():
                 z_out.writestr(extra_name, extra_data)
+
+    # Fill TOC page numbers without the "update fields?" prompt (needs local Word/WPS)
+    if generate_toc:
+        refreshed, refresh_msg = (False, "已关闭后台刷新")
+        if options.refresh_toc_with_word:
+            from .toc_refresh import refresh_toc_page_numbers
+
+            refreshed, refresh_msg = refresh_toc_page_numbers(out_path)
+        if refreshed:
+            fixes.append(refresh_msg)
+        else:
+            fixes.append(f"目录页码未自动填充（{refresh_msg}）：请在 Word 中右键目录 →「更新域」→「只更新页码」")
 
     lint_issues = lint_document(str(out_path), profile)
     return FormatResult(

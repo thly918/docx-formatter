@@ -39,13 +39,72 @@ _NUM_HEADING_RE = re.compile(r"^(\d+(?:\.\d+){0,4})[\s\u3000]+")
 # Manual list patterns
 _LIST_CN_PAREN_RE = re.compile(r"^[（(][一二三四五六七八九十]+[）)]")
 _LIST_ARABIC_PAREN_RE = re.compile(r"^[（(]\d+[）)]")
-_LIST_ARABIC_DOT_RE = re.compile(r"^\d+[.)、]\s*")
+# "1." / "1)" / "1、" — but not multi-level numbers such as "1.1" / "2.1.3" (headings / TOC entries)
+_LIST_ARABIC_DOT_RE = re.compile(r"^\d+(?:[)、]|\.(?!\d))\s*")
 _LIST_BULLET_RE = re.compile(r"^[•·▪●■◆○◇▶▷►\-–—*]\s+")
 
 _CLASSIFICATION_RE = re.compile(r"^密\s*级[：:]\s*(.*)$")
 _DATE_RE = re.compile(r"^(?:20\d{2}|19\d{2})\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?$")
 _META_PREFIX_RE = re.compile(r"^(?:项目代号|项目编号|文档编号|版本|版本号|编制|编写|作者|审核|批准)[：:]")
 _ORG_HINT_RE = re.compile(r"(?:有限公司|研究院|研究所|集团|学院|大学|中心|公司|部门|项目组)$")
+
+_TOC_TITLE_TEXTS = {"目录", "目次", "contents", "tableofcontents"}
+_TOC_STYLE_NAME_RE = re.compile(r"^(?:toc|目录)\s*([1-9])$", re.IGNORECASE)
+
+
+def is_toc_title_text(text: str) -> bool:
+    """True for '目录' / '目 录' / 'Contents' style TOC titles."""
+    return re.sub(r"[\s　]+", "", text).lower() in _TOC_TITLE_TEXTS
+
+
+def _is_toc_instr(instr: str) -> bool:
+    parts = instr.strip().split(None, 1)
+    return bool(parts) and parts[0].upper() == "TOC"
+
+
+def find_toc_field_paragraphs(children: List[ET.Element]) -> set:
+    """Return indices of top-level paragraphs lying inside a (possibly multi-paragraph) TOC field.
+
+    Tracks complex-field nesting (fldChar begin/separate/end + instrText) across paragraphs so
+    the begin/end-only boundary paragraphs are recognized too.
+    """
+    hits: set = set()
+    stack: List[str] = []
+
+    def _stack_has_toc() -> bool:
+        return any(_is_toc_instr(s) for s in stack)
+
+    for idx, ch in enumerate(children):
+        if local_name(ch.tag) != "p":
+            continue
+        hit = _stack_has_toc()
+        for node in ch.iter():
+            ln = local_name(node.tag)
+            if ln == "fldChar":
+                ftype = node.get(w_tag("fldCharType"))
+                if ftype == "begin":
+                    stack.append("")
+                elif ftype == "end" and stack:
+                    if _stack_has_toc():
+                        hit = True
+                    stack.pop()
+            elif ln == "instrText" and stack:
+                stack[-1] += node.text or ""
+                if _stack_has_toc():
+                    hit = True
+            elif ln == "fldSimple" and _is_toc_instr(node.get(w_tag("instr")) or ""):
+                hit = True
+        if hit:
+            hits.add(idx)
+    return hits
+
+
+def _style_toc_level(style_info: Optional[Dict[str, Any]]) -> Optional[int]:
+    if not style_info:
+        return None
+    m = _TOC_STYLE_NAME_RE.match((style_info.get("name") or "").strip())
+    return int(m.group(1)) if m else None
+
 
 _HEADING_ROLES = {
     1: Role.HEADING_1,
@@ -266,6 +325,11 @@ def analyze_document(
     default_sz = int(doc_defaults.get("sz", 24))
     children = [c for c in list(body) if local_name(c.tag) in ("p", "tbl")]
     cover_end_idx, cover_slots = _detect_cover_zone(children, styles, default_sz)
+    toc_field_paras = find_toc_field_paragraphs(children)
+    has_sdt_toc = any(
+        local_name(c.tag) == "sdt" and any(_is_toc_instr(t.text or "") for t in c.iter(w_tag("instrText")))
+        for c in list(body)
+    )
 
     # Pre-scan manual list runs to require >=2 consecutive items for ordered Chinese/Arabic prefixes
     manual_list_kind: Dict[int, str] = {}
@@ -383,6 +447,31 @@ def analyze_document(
             "numPr": num_pr,
         }
 
+        # 0. Table of contents: title「目 录」 and entries (TOC field span or toc N styles).
+        #    Must precede heading/list/empty checks, otherwise entries like "1.1 …" become lists
+        #    and field-boundary paragraphs get removed as empty, exposing raw TOC field code.
+        if txt and len(txt) <= 20 and is_toc_title_text(txt) and not has_img:
+            elements.append(
+                ElementInfo(
+                    body_index=idx, tag="p", orig_style_id=sid, orig_style_name=sname,
+                    text=txt, detected_role=Role.TOC_TITLE, confidence=0.97,
+                    reason="目录标题（目录 / 目 录 / Contents）",
+                    group_id="toc:title", features=features,
+                )
+            )
+            continue
+        toc_lvl = _style_toc_level(sinfo)
+        if (idx in toc_field_paras or toc_lvl is not None) and not has_img:
+            elements.append(
+                ElementInfo(
+                    body_index=idx, tag="p", orig_style_id=sid, orig_style_name=sname,
+                    text=txt or "[目录域边界]", detected_role=Role.TOC_ENTRY, confidence=0.97,
+                    reason="位于 Word 目录域（TOC）内" if idx in toc_field_paras else f"目录样式 '{sname}'",
+                    group_id="toc:entries", features={**features, "toc_level": toc_lvl},
+                )
+            )
+            continue
+
         # 1. Section-break-only paragraph
         if has_sect and not txt and not has_img:
             elements.append(
@@ -419,7 +508,17 @@ def analyze_document(
             )
             continue
 
-        # 3. Empty paragraph
+        # 3. Empty paragraph (but never drop paragraphs carrying field begin/end markers)
+        if not txt and ch.find(f".//{w_tag('fldChar')}") is not None:
+            elements.append(
+                ElementInfo(
+                    body_index=idx, tag="p", orig_style_id=sid, orig_style_name=sname,
+                    text="[域边界段落]", detected_role=Role.KEEP_ORIGINAL, confidence=0.9,
+                    reason="仅含域起止标记的段落（删除会破坏域配对）",
+                    group_id="field_boundary", features=features,
+                )
+            )
+            continue
         if not txt:
             elements.append(
                 ElementInfo(
@@ -686,5 +785,6 @@ def analyze_document(
         "landscape_sections": landscape_sections,
         "default_sz": default_sz,
         "cover_detected": cover_end_idx >= 0,
+        "has_toc": has_sdt_toc or any(e.detected_role in (Role.TOC_TITLE, Role.TOC_ENTRY) for e in elements),
     }
     return elements, cover_slots, doc_meta

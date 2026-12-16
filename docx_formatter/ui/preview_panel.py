@@ -200,6 +200,7 @@ class PreviewPanel(QWidget):
             f"正文 {st.get('body_formatted', 0)} · 列表 {st.get('lists_formatted', 0)} · "
             f"表格 {st.get('tables_formatted', 0)} · 图片 {st.get('figures_formatted', 0)} · "
             f"题注 {st.get('captions_formatted', 0)} · 文献 {st.get('bibliography_formatted', 0)} · "
+            f"目录条目 {st.get('toc_entries', 0)} · "
             f"分节 {st.get('sections_preserved', 1)} · 剥离双重编号 {st.get('double_numbers_stripped', 0)} · "
             f"统一颜色 {st.get('colors_cleaned', 0)} · 清理空段 {st.get('empty_removed', 0)}"
         )

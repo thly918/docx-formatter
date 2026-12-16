@@ -288,6 +288,10 @@ def launch_app(store_dir: Optional[str] = None) -> int:
             self.chk_remove_empty = QCheckBox("清理正文中多余的空白段落")
             self.chk_remove_empty.setChecked(True)
             col1.addWidget(self.chk_remove_empty)
+
+            self.chk_toc_refresh = QCheckBox("生成后调用本机 Word/WPS 后台刷新目录页码（不弹窗）")
+            self.chk_toc_refresh.setChecked(True)
+            col1.addWidget(self.chk_toc_refresh)
             opt_layout.addLayout(col1, 1)
 
             col2 = QFormLayout()
@@ -327,6 +331,12 @@ def launch_app(store_dir: Optional[str] = None) -> int:
             self.cmb_link.addItem("统一为黑色（不标蓝、无下划线）", "black")
             self.cmb_link.addItem("保留目标文档原超链接颜色", "preserve")
             col2.addRow("超链接样式：", self.cmb_link)
+
+            self.cmb_toc = QComboBox()
+            self.cmb_toc.addItem("原文有目录时按模板重建（推荐）", "rebuild")
+            self.cmb_toc.addItem("原文无目录时也自动插入目录", "auto_insert")
+            self.cmb_toc.addItem("目录保持原样不处理", "keep")
+            col2.addRow("目录处理：", self.cmb_toc)
             opt_layout.addLayout(col2, 1)
 
             layout.addWidget(opt_box)
@@ -412,6 +422,8 @@ def launch_app(store_dir: Optional[str] = None) -> int:
                 remove_redundant_empty_paragraphs=self.chk_remove_empty.isChecked(),
                 hyperlink_style_mode=str(self.cmb_link.currentData()),
                 bibliography_font_mode=str(self.cmb_bib.currentData()),
+                toc_mode=str(self.cmb_toc.currentData()),
+                refresh_toc_with_word=self.chk_toc_refresh.isChecked(),
             )
 
         def _refresh_templates(self, select_id: Optional[str] = None) -> None:

@@ -203,6 +203,107 @@ class TestSyntheticPipeline(unittest.TestCase):
             self.assertEqual(payload["lint_issues"], [])
             self.assertTrue(cli_out.is_file())
 
+    def test_toc_rebuild_and_auto_insert(self) -> None:
+        def _fld(kind: str) -> str:
+            return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
+
+        toc_entry = (
+            '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr>{pre}'
+            '<w:hyperlink w:anchor="_Toc1"><w:r><w:rPr><w:color w:val="0070C0"/></w:rPr><w:t>{text}</w:t></w:r>'
+            '<w:r><w:tab/></w:r><w:r><w:t>{page}</w:t></w:r></w:hyperlink></w:p>'
+        )
+        headings = (
+            '<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>第一章</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>正文。</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="H2"/></w:pPr><w:r><w:t>第一节</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>正文二。</w:t></w:r></w:p>'
+        )
+        with_toc = (
+            '<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>目 录</w:t></w:r></w:p>'
+            + toc_entry.format(
+                pre=_fld("begin") + '<w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r>' + _fld("separate"),
+                text="1 第一章",
+                page="1",
+            )
+            + toc_entry.format(pre="", text="1.1 第一节", page="2")
+            + toc_entry.format(pre="", text="1.2 第二节", page="3")
+            + "<w:p>" + _fld("end") + "</w:p>"
+            + headings
+        )
+        tpl_body = '<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>示例标题</w:t></w:r></w:p>'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            tpl_path, tgt_path, plain_path = td / "tpl.docx", td / "toc.docx", td / "plain.docx"
+            _make_minimal_docx(tpl_path, tpl_body, _SYNTH_STYLES, _SYNTH_NUMBERING)
+            _make_minimal_docx(tgt_path, with_toc, _SYNTH_STYLES, _SYNTH_NUMBERING)
+            _make_minimal_docx(plain_path, headings, _SYNTH_STYLES, _SYNTH_NUMBERING)
+            prof = profile_template(str(tpl_path))
+
+            plan = build_mapping_plan(prof, str(tgt_path), FormatOptions(refresh_toc_with_word=False))
+            roles = [plan.resolve_role(e.body_index) for e in plan.elements]
+            self.assertEqual(roles[0], Role.TOC_TITLE)
+            self.assertEqual(roles[1:5], [Role.TOC_ENTRY] * 4)
+            self.assertNotIn(Role.LIST_ORDERED_1, roles)
+
+            out = td / "out.docx"
+            res = rebuild_document(plan, str(out))
+            self.assertEqual(res.lint_issues, [])
+            self.assertEqual(res.stats["toc_entries"], 2)
+            self.assertEqual(res.stats["lists_formatted"], 0)
+            with zipfile.ZipFile(out) as zf:
+                root = ET.fromstring(zf.read("word/document.xml"))
+                styles_root = ET.fromstring(zf.read("word/styles.xml"))
+            style_names = {
+                (s.find(w_tag("name")).get(w_tag("val")) if s.find(w_tag("name")) is not None else ""): s.get(w_tag("styleId"))
+                for s in styles_root.findall(w_tag("style"))
+            }
+            for name in ("toc 1", "toc 2", "toc 3", "TOC Heading"):
+                self.assertIn(name, style_names)
+
+            body = root.find(w_tag("body"))
+            assert body is not None
+            paras = body.findall(w_tag("p"))
+            title = paras[0]
+            self.assertEqual(get_text(title), "目 录")
+            self.assertEqual(title.find(f"{w_tag('pPr')}/{w_tag('pStyle')}").get(w_tag("val")), style_names["TOC Heading"])
+            self.assertEqual(title.find(f"{w_tag('pPr')}/{w_tag('numPr')}/{w_tag('numId')}").get(w_tag("val")), "0")
+
+            entry_texts = [
+                get_text(p.find(w_tag("hyperlink"))).split("\t")[0]
+                for p in paras
+                if (p.find(f"{w_tag('pPr')}/{w_tag('pStyle')}") is not None
+                    and p.find(f"{w_tag('pPr')}/{w_tag('pStyle')}").get(w_tag("val")) in (style_names["toc 1"], style_names["toc 2"]))
+            ]
+            self.assertEqual(entry_texts, ["1 第一章", "1.1 第一节"])
+
+            instrs = [t.text or "" for t in root.iter(w_tag("instrText"))]
+            self.assertEqual(sum(1 for s in instrs if s.strip().startswith("TOC")), 1)
+            fld_types = [f.get(w_tag("fldCharType")) for f in root.iter(w_tag("fldChar"))]
+            self.assertEqual(fld_types.count("begin"), fld_types.count("end"))
+            # Every TOC hyperlink anchor points at a bookmark that exists
+            bm_names = {b.get(w_tag("name")) for b in root.iter(w_tag("bookmarkStart"))}
+            anchors = {h.get(w_tag("anchor")) for h in root.iter(w_tag("hyperlink"))}
+            self.assertTrue(anchors and anchors <= bm_names)
+            self.assertEqual(len(root.findall(f".//{w_tag('color')}")), 0)
+
+            # Plain document: rebuild mode inserts nothing, auto_insert adds one TOC
+            plain_plan = build_mapping_plan(prof, str(plain_path), FormatOptions(refresh_toc_with_word=False))
+            res_plain = rebuild_document(plain_plan, str(td / "plain_out.docx"))
+            self.assertNotIn("toc_entries", res_plain.stats)
+            auto_plan = build_mapping_plan(
+                prof, str(plain_path), FormatOptions(toc_mode="auto_insert", refresh_toc_with_word=False)
+            )
+            auto_out = td / "auto_out.docx"
+            res_auto = rebuild_document(auto_plan, str(auto_out))
+            self.assertEqual(res_auto.lint_issues, [])
+            self.assertEqual(res_auto.stats["toc_entries"], 2)
+            with zipfile.ZipFile(auto_out) as zf:
+                aroot = ET.fromstring(zf.read("word/document.xml"))
+            abody = aroot.find(w_tag("body"))
+            assert abody is not None
+            self.assertEqual(get_text(abody.findall(w_tag("p"))[0]), "目 录")
+
     def test_all_python_modules_compile(self) -> None:
         """Ensure all engine + PySide6 UI modules have valid Python syntax."""
         py_files = list((PROJECT_ROOT / "docx_formatter").rglob("*.py")) + [PROJECT_ROOT / "app.py"]

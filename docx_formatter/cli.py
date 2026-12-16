@@ -77,6 +77,8 @@ def _cmd_format(args: argparse.Namespace) -> int:
         font_color_mode=args.font_color,
         hyperlink_style_mode="black" if args.hyperlink_black else ("preserve" if args.keep_hyperlink_color else "template"),
         bibliography_font_mode="compact_9pt" if args.compact_bib else "template",
+        toc_mode=args.toc,
+        refresh_toc_with_word=not args.no_toc_refresh,
     )
     plan = build_mapping_plan(prof, args.target, opts)
     out_path = args.output or str(Path(args.target).with_name(f"{Path(args.target).stem}_已格式化.docx"))
@@ -171,6 +173,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmt.add_argument("--hyperlink-black", action="store_true", help="外部超链接也统一为黑色无下划线")
     p_fmt.add_argument("--keep-hyperlink-color", action="store_true", help="保留原超链接颜色")
     p_fmt.add_argument("--compact-bib", action="store_true", help="参考文献使用紧凑 9pt 字号")
+    p_fmt.add_argument(
+        "--toc",
+        choices=["rebuild", "auto_insert", "keep"],
+        default="rebuild",
+        help="目录处理：rebuild(默认，原文有目录时按模板重建) / auto_insert(无目录时也插入) / keep(原样保留)",
+    )
+    p_fmt.add_argument("--no-toc-refresh", action="store_true", help="不调用本机 Word/WPS 刷新目录页码")
     p_fmt.add_argument("--json", action="store_true", help="输出 JSON")
     p_fmt.set_defaults(func=_cmd_format)
 

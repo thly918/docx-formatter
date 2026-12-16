@@ -27,7 +27,7 @@ HEADING_PREFIX_RE: Pattern[str] = re.compile(
 ORDERED_LIST_PREFIX_RE: Pattern[str] = re.compile(
     r"^(?:[（(][一二三四五六七八九十\d]+[）)][\s\u3000、.]*"
     r"|[一二三四五六七八九十]+[、.][\s\u3000]*"
-    r"|\d+[.)、][\s\u3000]*"
+    r"|\d+(?:[)、]|\.(?!\d))[\s\u3000]*"
     r"|[a-zA-Z][.)][\s\u3000]*)"
 )
 

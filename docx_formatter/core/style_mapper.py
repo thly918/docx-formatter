@@ -31,6 +31,9 @@ _GROUP_DISPLAY_NAMES: Dict[str, str] = {
     "heuristic:manual_list_arabic_paren": "手动数字括号列表（(1)、(2)…）",
     "heuristic:manual_list_arabic_dot": "手动数字列表（1.、2.…）",
     "heuristic:manual_list_bullet": "手动项目符号列表（• / -）",
+    "toc:title": "目录标题（目 录）",
+    "toc:entries": "目录条目（Word 目录域 / 目录样式）",
+    "field_boundary": "域起止标记段落（保留以免域代码外露）",
     "tbl_normal": "无样式 · 常规正文表格（≤5列）",
     "tbl_wide": "无样式 · 多列宽表（≥6列）",
 }
@@ -83,6 +86,8 @@ def _group_notes(gid: str, items: List[ElementInfo], profile: TemplateProfile) -
         return "将抽取密级/标题/单位/日期填入模板封面" if profile.has_cover else "模板无封面，保留原文"
     if role == Role.BIBLIOGRAPHY:
         return f"将套用模板参考文献样式 {profile.bibliography_style_id} 并保留所有引用书签"
+    if role in (Role.TOC_TITLE, Role.TOC_ENTRY):
+        return "旧目录将被删除，按模板目录样式（目录 1–3 级）重建自动目录"
     return items[0].reason
 
 

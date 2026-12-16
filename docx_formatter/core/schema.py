@@ -34,6 +34,8 @@ class Role(str, Enum):
     BLOCK_QUOTE = "block_quote"
     CODE_BLOCK = "code_block"
     BIBLIOGRAPHY = "bibliography"
+    TOC_TITLE = "toc_title"
+    TOC_ENTRY = "toc_entry"
     SECTION_BREAK = "section_break"
     EMPTY_REMOVE = "empty_remove"
     KEEP_ORIGINAL = "keep_original"
@@ -64,6 +66,8 @@ ROLE_LABELS: Dict[Role, str] = {
     Role.BLOCK_QUOTE: "引述块",
     Role.CODE_BLOCK: "代码块",
     Role.BIBLIOGRAPHY: "参考文献条目",
+    Role.TOC_TITLE: "目录标题（「目 录」，不编号、不进目录）",
+    Role.TOC_ENTRY: "目录条目（按模板重建自动目录）",
     Role.SECTION_BREAK: "分节符（保留横竖版切换）",
     Role.EMPTY_REMOVE: "多余空段（移除）",
     Role.KEEP_ORIGINAL: "保持原样",
@@ -203,6 +207,10 @@ class FormatOptions:
     remove_redundant_empty_paragraphs: bool = True
     hyperlink_style_mode: str = "template"
     bibliography_font_mode: str = "template"
+    # 目录处理：rebuild=原文有目录时按模板重建；auto_insert=原文无目录时也自动插入；keep=原样保留
+    toc_mode: str = "rebuild"
+    # 生成后若本机装有 Word/WPS，则在后台静默刷新目录页码（不弹窗）
+    refresh_toc_with_word: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
