@@ -124,6 +124,33 @@ def _is_superscript_or_subscript(rPr: Optional[ET.Element]) -> bool:
     return (va.get(w_tag("val")) or "").lower() in ("superscript", "subscript")
 
 
+def _run_non_black_color_key(r: ET.Element) -> Optional[str]:
+    """Return a normalized key if run has an explicit non-black color, else None."""
+    rPr = r.find(w_tag("rPr"))
+    if rPr is None:
+        return None
+    col = rPr.find(w_tag("color"))
+    if col is None:
+        return None
+    val = (col.get(w_tag("val")) or "").lower()
+    theme = (col.get(w_tag("themeColor")) or "").lower()
+    if not val and not theme:
+        return None
+    if val in ("000000", "auto") and not theme:
+        return None
+    return f"{val}|{theme}"
+
+
+def _is_hyperlink_rstyle(rPr: ET.Element, hyperlink_style_id: Optional[str]) -> bool:
+    rs = rPr.find(w_tag("rStyle"))
+    if rs is None:
+        return False
+    val = rs.get(w_tag("val")) or ""
+    if hyperlink_style_id and val == hyperlink_style_id:
+        return True
+    return "hyperlink" in val.lower() or "超链接" in val
+
+
 def clean_paragraph_runs(
     p: ET.Element,
     *,
@@ -132,13 +159,18 @@ def clean_paragraph_runs(
     strip_fonts: bool = True,
     strip_size: bool = True,
     strip_black_color: bool = True,
+    strip_color_always: bool = False,
+    strip_all_uniform_color: bool = False,
+    strip_superscript_color: bool = False,
     preserve_sz_value: Optional[int] = None,
     hyperlink_style_id: Optional[str] = None,
     hyperlink_style_mode: str = "template",
+    color_counter: Optional[List[int]] = None,
 ) -> int:
     """Clean direct formatting on runs in paragraph `p` while preserving inline semantics.
 
-    Returns number of runs modified.
+    Returns number of runs modified. If `color_counter` (1-item int list) is passed,
+    increments `color_counter[0]` for each non-black color stripped.
     """
     modified = 0
 
@@ -154,12 +186,21 @@ def clean_paragraph_runs(
             if len(list(p_rPr)) == 0:
                 pPr.remove(p_rPr)
 
-    # 2. Collect direct non-hyperlink text runs to decide whether bold is uniform across entire paragraph
+    # 2. Collect text runs (direct + inside w:fldSimple) to detect uniform bold / uniform color
     direct_text_runs: List[ET.Element] = []
+    non_sup_text_runs: List[ET.Element] = []
     for child in list(p):
-        if local_name(child.tag) == "r" and not _is_special_run(child):
-            if get_text(child).strip():
-                direct_text_runs.append(child)
+        ln = local_name(child.tag)
+        cand_runs: List[ET.Element] = []
+        if ln == "r":
+            cand_runs = [child]
+        elif ln == "fldSimple":
+            cand_runs = child.findall(w_tag("r"))
+        for r in cand_runs:
+            if not _is_special_run(r) and get_text(r).strip():
+                direct_text_runs.append(r)
+                if not _is_superscript_or_subscript(r.find(w_tag("rPr"))):
+                    non_sup_text_runs.append(r)
 
     all_bold = False
     if direct_text_runs and strip_all_uniform_bold:
@@ -167,50 +208,77 @@ def clean_paragraph_runs(
             is_bool_on(r.find(f"{w_tag('rPr')}/{w_tag('b')}")) for r in direct_text_runs
         )
 
-    # 3. Clean direct runs
+    all_uniform_color = False
+    if non_sup_text_runs and strip_all_uniform_color:
+        color_keys = [_run_non_black_color_key(r) for r in non_sup_text_runs]
+        if color_keys[0] is not None and all(k == color_keys[0] for k in color_keys):
+            all_uniform_color = True
+
+    def _clean_normal_run(r: ET.Element) -> bool:
+        if _is_special_run(r):
+            return False
+        rPr = r.find(w_tag("rPr"))
+        if rPr is None:
+            if preserve_sz_value is not None:
+                rPr = ET.Element(w_tag("rPr"))
+                r.insert(0, rPr)
+                set_child_ordered(rPr, w_tag("sz"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
+                set_child_ordered(rPr, w_tag("szCs"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
+                return True
+            return False
+
+        is_sup = _is_superscript_or_subscript(rPr)
+        before_len = len(list(rPr))
+        had_non_black = _run_non_black_color_key(r) is not None
+        if strip_fonts:
+            remove_children(rPr, ["rFonts"])
+        if strip_size and not is_sup:
+            remove_children(rPr, ["sz", "szCs"])
+        if strip_bold_always or all_bold:
+            remove_children(rPr, ["b", "bCs"])
+
+        col = rPr.find(w_tag("color"))
+        if col is not None:
+            if is_sup:
+                if strip_superscript_color:
+                    rPr.remove(col)
+                    if had_non_black and color_counter is not None:
+                        color_counter[0] += 1
+            elif strip_color_always or all_uniform_color:
+                rPr.remove(col)
+                if had_non_black and color_counter is not None:
+                    color_counter[0] += 1
+            elif strip_black_color:
+                val = (col.get(w_tag("val")) or "").lower()
+                theme = col.get(w_tag("themeColor"))
+                if val in ("000000", "auto") and not theme:
+                    rPr.remove(col)
+
+        # Fix stray szCs mismatch on superscripts (e.g., sz=18 with szCs=28)
+        if is_sup:
+            sz_el = rPr.find(w_tag("sz"))
+            szcs_el = rPr.find(w_tag("szCs"))
+            if sz_el is not None and szcs_el is not None:
+                szcs_el.set(w_tag("val"), sz_el.get(w_tag("val")) or "18")
+
+        if preserve_sz_value is not None and not is_sup:
+            set_child_ordered(rPr, w_tag("sz"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
+            set_child_ordered(rPr, w_tag("szCs"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
+
+        if len(list(rPr)) == 0:
+            r.remove(rPr)
+        return len(list(rPr)) != before_len or preserve_sz_value is not None
+
+    # 3. Clean direct runs, fldSimple runs, and hyperlinks
     for child in list(p):
         ln = local_name(child.tag)
         if ln == "r":
-            if _is_special_run(child):
-                continue
-            rPr = child.find(w_tag("rPr"))
-            if rPr is None:
-                if preserve_sz_value is not None:
-                    rPr = ET.Element(w_tag("rPr"))
-                    child.insert(0, rPr)
-                    set_child_ordered(rPr, w_tag("sz"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
-                    set_child_ordered(rPr, w_tag("szCs"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
-                    modified += 1
-                continue
-
-            is_sup = _is_superscript_or_subscript(rPr)
-            before_len = len(list(rPr))
-            if strip_fonts:
-                remove_children(rPr, ["rFonts"])
-            if strip_size and not is_sup:
-                remove_children(rPr, ["sz", "szCs"])
-            if strip_bold_always or all_bold:
-                remove_children(rPr, ["b", "bCs"])
-            if strip_black_color and not is_sup:
-                col = rPr.find(w_tag("color"))
-                if col is not None and (col.get(w_tag("val")) or "").lower() in ("000000", "auto"):
-                    rPr.remove(col)
-            # Fix stray szCs mismatch on superscripts (e.g., sz=18 with szCs=28)
-            if is_sup:
-                sz_el = rPr.find(w_tag("sz"))
-                szcs_el = rPr.find(w_tag("szCs"))
-                if sz_el is not None and szcs_el is not None:
-                    szcs_el.set(w_tag("val"), sz_el.get(w_tag("val")) or "18")
-
-            if preserve_sz_value is not None and not is_sup:
-                set_child_ordered(rPr, w_tag("sz"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
-                set_child_ordered(rPr, w_tag("szCs"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
-
-            if len(list(rPr)) == 0:
-                child.remove(rPr)
-            if len(list(rPr)) != before_len or preserve_sz_value is not None:
+            if _clean_normal_run(child):
                 modified += 1
-
+        elif ln == "fldSimple":
+            for r in child.findall(w_tag("r")):
+                if _clean_normal_run(r):
+                    modified += 1
         elif ln == "hyperlink":
             # Handle internal citation links & external URL hyperlinks carefully
             is_external = child.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id") is not None
@@ -220,15 +288,51 @@ def clean_paragraph_runs(
                     rPr = ET.Element(w_tag("rPr"))
                     r.insert(0, rPr)
                 is_sup = _is_superscript_or_subscript(rPr)
+                had_non_black = _run_non_black_color_key(r) is not None
                 if is_sup:
-                    # Keep superscript citation appearance, fix szCs mismatch
+                    # Keep superscript citation vertical alignment, fix szCs mismatch
                     sz_el = rPr.find(w_tag("sz"))
                     szcs_el = rPr.find(w_tag("szCs"))
                     if sz_el is not None and szcs_el is not None:
                         szcs_el.set(w_tag("val"), sz_el.get(w_tag("val")) or "18")
                     remove_children(rPr, ["rFonts"])
+                    if strip_superscript_color:
+                        remove_children(rPr, ["color", "u"])
+                        if _is_hyperlink_rstyle(rPr, hyperlink_style_id):
+                            remove_children(rPr, ["rStyle"])
+                        if had_non_black and color_counter is not None:
+                            color_counter[0] += 1
                     modified += 1
-                elif is_external and hyperlink_style_mode == "template" and hyperlink_style_id:
+                elif not is_external:
+                    # Internal anchor link (non-superscript)
+                    if strip_fonts:
+                        remove_children(rPr, ["rFonts"])
+                    if strip_color_always or all_uniform_color:
+                        remove_children(rPr, ["color"])
+                        if hyperlink_style_mode == "black":
+                            remove_children(rPr, ["u"])
+                            if _is_hyperlink_rstyle(rPr, hyperlink_style_id):
+                                remove_children(rPr, ["rStyle"])
+                        if had_non_black and color_counter is not None:
+                            color_counter[0] += 1
+                    if len(list(rPr)) == 0:
+                        r.remove(rPr)
+                    modified += 1
+                elif hyperlink_style_mode == "black":
+                    remove_children(rPr, ["rFonts", "color", "u"])
+                    if _is_hyperlink_rstyle(rPr, hyperlink_style_id):
+                        remove_children(rPr, ["rStyle"])
+                    if preserve_sz_value is not None:
+                        set_child_ordered(rPr, w_tag("sz"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
+                        set_child_ordered(rPr, w_tag("szCs"), RPR_ORDER, {w_tag("val"): str(preserve_sz_value)})
+                    else:
+                        remove_children(rPr, ["sz", "szCs"])
+                    if had_non_black and color_counter is not None:
+                        color_counter[0] += 1
+                    if len(list(rPr)) == 0:
+                        r.remove(rPr)
+                    modified += 1
+                elif hyperlink_style_mode == "template" and hyperlink_style_id:
                     remove_children(rPr, ["rFonts", "color", "u"])
                     set_child_ordered(rPr, w_tag("rStyle"), RPR_ORDER, {w_tag("val"): hyperlink_style_id})
                     if preserve_sz_value is not None:

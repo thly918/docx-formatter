@@ -311,6 +311,12 @@ def launch_app(store_dir: Optional[str] = None) -> int:
             self.cmb_caption.addItem("保留黑体加粗 10.5pt", "keep_bold")
             col2.addRow("图/表题注：", self.cmb_caption)
 
+            self.cmb_font_color = QComboBox()
+            self.cmb_font_color.addItem("全部按模板统一为黑色（含表题/标题/上标引用）", "template_all")
+            self.cmb_font_color.addItem("按模板统一（保留正文局部强调与上标引用色）", "template_smart")
+            self.cmb_font_color.addItem("保留原稿非黑色文字颜色", "preserve")
+            col2.addRow("字体颜色：", self.cmb_font_color)
+
             self.cmb_bib = QComboBox()
             self.cmb_bib.addItem("按模板参考文献字号（12pt）", "template")
             self.cmb_bib.addItem("紧凑五号半 / 小五（9pt）", "compact_9pt")
@@ -318,6 +324,7 @@ def launch_app(store_dir: Optional[str] = None) -> int:
 
             self.cmb_link = QComboBox()
             self.cmb_link.addItem("套用模板超链接样式", "template")
+            self.cmb_link.addItem("统一为黑色（不标蓝、无下划线）", "black")
             self.cmb_link.addItem("保留目标文档原超链接颜色", "preserve")
             col2.addRow("超链接样式：", self.cmb_link)
             opt_layout.addLayout(col2, 1)
@@ -401,6 +408,7 @@ def launch_app(store_dir: Optional[str] = None) -> int:
                 table_mode=str(self.cmb_table_mode.currentData()),
                 table_header_shading=str(self.cmb_table_shd.currentData()),
                 caption_style_mode=str(self.cmb_caption.currentData()),
+                font_color_mode=str(self.cmb_font_color.currentData()),
                 remove_redundant_empty_paragraphs=self.chk_remove_empty.isChecked(),
                 hyperlink_style_mode=str(self.cmb_link.currentData()),
                 bibliography_font_mode=str(self.cmb_bib.currentData()),

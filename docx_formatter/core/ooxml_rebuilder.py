@@ -411,10 +411,32 @@ def _build_sect_pr(
     return sp
 
 
+def _color_clean_kwargs(options: FormatOptions, *, structural: bool) -> Dict[str, bool]:
+    mode = options.font_color_mode
+    if mode == "template_all":
+        return {
+            "strip_color_always": True,
+            "strip_all_uniform_color": True,
+            "strip_superscript_color": True,
+        }
+    if mode == "template_smart":
+        return {
+            "strip_color_always": structural,
+            "strip_all_uniform_color": True,
+            "strip_superscript_color": False,
+        }
+    return {
+        "strip_color_always": False,
+        "strip_all_uniform_color": False,
+        "strip_superscript_color": False,
+    }
+
+
 def _format_table(
     tbl: ET.Element,
     profile: TemplateProfile,
     options: FormatOptions,
+    color_counter: Optional[List[int]] = None,
 ) -> None:
     """Apply template Table style, uniform borders, header repetition, and clean cell runs."""
     rows = tbl.findall(w_tag("tr"))
@@ -532,6 +554,8 @@ def _format_table(
                     preserve_sz_value=target_sz,
                     hyperlink_style_id=profile.hyperlink_style_id,
                     hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=(r_idx == 0)),
                 )
 
 
@@ -558,7 +582,9 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
         "sections_preserved": 1,
         "media_copied": 0,
         "hyperlinks_remapped": 0,
+        "colors_cleaned": 0,
     }
+    color_counter: List[int] = [0]
     fixes: List[str] = []
 
     with zipfile.ZipFile(tpl_path, "r") as z_tpl, zipfile.ZipFile(tgt_path, "r") as z_tgt:
@@ -760,7 +786,7 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
 
             # Table
             if role == Role.TABLE and local_name(node.tag) == "tbl":
-                _format_table(node, profile, options)
+                _format_table(node, profile, options, color_counter=color_counter)
                 tpl_body.append(node)
                 stats["tables_formatted"] += 1
                 after_heading = False
@@ -803,6 +829,8 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     strip_size=True,
                     hyperlink_style_id=profile.hyperlink_style_id,
                     hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=True),
                 )
                 stats["headings_formatted"] += 1
                 after_heading = True
@@ -825,6 +853,8 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     strip_bold_always=True,
                     strip_fonts=True,
                     strip_size=True,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=True),
                 )
                 stats["unnumbered_headings_formatted"] += 1
                 after_heading = True
@@ -846,6 +876,8 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     strip_size=True,
                     hyperlink_style_id=profile.hyperlink_style_id,
                     hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=False),
                 )
                 stats["body_formatted"] += 1
                 after_heading = False
@@ -877,6 +909,8 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     strip_size=True,
                     hyperlink_style_id=profile.hyperlink_style_id,
                     hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=False),
                 )
                 stats["lists_formatted"] += 1
                 after_heading = False
@@ -902,6 +936,8 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     strip_size=True,
                     hyperlink_style_id=profile.hyperlink_style_id,
                     hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=False),
                 )
                 stats["lists_formatted"] += 1
                 after_heading = False
@@ -935,6 +971,10 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     strip_fonts=True,
                     strip_size=(options.caption_style_mode == "template"),
                     preserve_sz_value=None if options.caption_style_mode == "template" else 21,
+                    hyperlink_style_id=profile.hyperlink_style_id,
+                    hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=True),
                 )
                 stats["captions_formatted"] += 1
                 after_heading = False
@@ -951,6 +991,10 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     strip_fonts=True,
                     strip_size=(options.caption_style_mode == "template"),
                     preserve_sz_value=None if options.caption_style_mode == "template" else 21,
+                    hyperlink_style_id=profile.hyperlink_style_id,
+                    hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=True),
                 )
                 stats["captions_formatted"] += 1
                 after_heading = False
@@ -972,6 +1016,10 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     strip_fonts=True,
                     strip_size=True,
                     preserve_sz_value=18,
+                    hyperlink_style_id=profile.hyperlink_style_id,
+                    hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=False),
                 )
                 after_heading = False
 
@@ -993,6 +1041,8 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                     preserve_sz_value=bib_sz,
                     hyperlink_style_id=profile.hyperlink_style_id,
                     hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=False),
                 )
                 stats["bibliography_formatted"] += 1
                 after_heading = False
@@ -1002,7 +1052,15 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                 pPr = get_or_create_pPr(node)
                 remove_children(pPr, ["pStyle", "ind", "spacing", "jc", "numPr", "pBdr", "shd"])
                 set_child_ordered(pPr, w_tag("pStyle"), PPR_ORDER, {w_tag("val"): q_sid})
-                clean_paragraph_runs(node, strip_fonts=True, strip_size=True)
+                clean_paragraph_runs(
+                    node,
+                    strip_fonts=True,
+                    strip_size=True,
+                    hyperlink_style_id=profile.hyperlink_style_id,
+                    hyperlink_style_mode=options.hyperlink_style_mode,
+                    color_counter=color_counter,
+                    **_color_clean_kwargs(options, structural=False),
+                )
                 after_heading = False
 
             elif role == Role.CODE_BLOCK:
@@ -1036,6 +1094,8 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
         )
         tpl_body.append(final_sp)
 
+        stats["colors_cleaned"] = color_counter[0]
+
         # Summary fixes
         if profile.heading_numbering.get("all_flush_left"):
             fixes.append("已继承模板 numbering.xml，1–6 级标题编号全部顶格对齐")
@@ -1043,6 +1103,8 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
             fixes.append(f"已将 {stats['lists_formatted']} 条列表转为模板第二行顶格自动列表")
         if stats["tables_formatted"] > 0:
             fixes.append(f"已统一 {stats['tables_formatted']} 个表格为模板样式（mode={options.table_mode}）")
+        if stats["colors_cleaned"] > 0:
+            fixes.append(f"已统一清理 {stats['colors_cleaned']} 处非模板文字颜色（mode={options.font_color_mode}）")
         if stats["empty_removed"] > 0:
             fixes.append(f"已清理 {stats['empty_removed']} 个多余空段")
 

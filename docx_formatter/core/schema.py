@@ -199,6 +199,7 @@ class FormatOptions:
     table_mode: str = "adaptive"
     table_header_shading: str = "template"
     caption_style_mode: str = "template"
+    font_color_mode: str = "template_all"
     remove_redundant_empty_paragraphs: bool = True
     hyperlink_style_mode: str = "template"
     bibliography_font_mode: str = "template"

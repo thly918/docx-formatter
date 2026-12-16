@@ -122,12 +122,12 @@ class TestSyntheticPipeline(unittest.TestCase):
             )
             tgt_body = (
                 '<w:p><w:pPr><w:pStyle w:val="H1"/><w:rPr><w:sz w:val="28"/></w:rPr></w:pPr><w:r><w:t>1.1 重复编号测试</w:t></w:r></w:p>'
-                '<w:p><w:r><w:t>普通正文含</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>局部加粗</w:t></w:r><w:r><w:t>内容。</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>普通正文含</w:t></w:r><w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>局部加粗</w:t></w:r><w:r><w:t>内容。</w:t></w:r></w:p>'
                 '<w:p><w:r><w:t>（一）第一条建议；</w:t></w:r></w:p>'
                 '<w:p><w:r><w:t>（二）第二条建议。</w:t></w:r></w:p>'
-                '<w:p><w:pPr><w:jc w:val="center"/><w:keepNext/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>表 1-1 示例表</w:t></w:r></w:p>'
-                '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>列1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列2</w:t></w:r></w:p></w:tc></w:tr>'
-                '<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+                '<w:p><w:pPr><w:jc w:val="center"/><w:keepNext/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="1F4E79"/></w:rPr><w:t>表 1-1 示例表</w:t></w:r></w:p>'
+                '<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>列1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列2</w:t></w:r></w:p></w:tc></w:tr>'
+                '<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r><w:hyperlink w:anchor="ref1"><w:r><w:rPr><w:color w:val="1F4E79"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r></w:hyperlink></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
                 '<w:p><w:pPr><w:ind w:left="400" w:hanging="400"/></w:pPr><w:r><w:t>[1] 参考文献条目示例。</w:t></w:r></w:p>'
                 '<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>附录</w:t></w:r></w:p>'
             )
@@ -158,10 +158,32 @@ class TestSyntheticPipeline(unittest.TestCase):
                 assert body is not None
                 paras = body.findall(w_tag("p"))
                 self.assertEqual(get_text(paras[0]), "重复编号测试")
-                # Verify local bold survived inside body paragraph
+                # Verify local bold survived inside body paragraph while all direct colors were unified (template_all)
                 bold_runs = [r for r in paras[1].findall(w_tag("r")) if r.find(f"{w_tag('rPr')}/{w_tag('b')}") is not None]
                 self.assertEqual(len(bold_runs), 1)
                 self.assertEqual(get_text(bold_runs[0]), "局部加粗")
+                self.assertEqual(len(body.findall(f".//{w_tag('color')}")), 0)
+                self.assertGreaterEqual(res.stats["colors_cleaned"], 4)
+
+            # Also verify template_smart: strips caption & table header colors, preserves local red + superscript color
+            smart_out = td / "smart_out.docx"
+            smart_plan = build_mapping_plan(prof, str(tgt_path), FormatOptions(font_color_mode="template_smart"))
+            smart_res = rebuild_document(smart_plan, str(smart_out))
+            self.assertEqual(smart_res.lint_issues, [])
+            with zipfile.ZipFile(smart_out) as zf:
+                sroot = ET.fromstring(zf.read("word/document.xml"))
+                sbody = sroot.find(w_tag("body"))
+                assert sbody is not None
+                sparas = sbody.findall(w_tag("p"))
+                # Table caption (para 4) has NO color; table header has NO color
+                self.assertEqual(len(sparas[4].findall(f".//{w_tag('color')}")), 0)
+                stbl = sbody.find(w_tag("tbl"))
+                assert stbl is not None
+                self.assertEqual(len(stbl.findall(w_tag("tr"))[0].findall(f".//{w_tag('color')}")), 0)
+                # Local red emphasis in body + blue superscript in table cell survived
+                rem_colors = [c.get(w_tag("val")) for c in sbody.findall(f".//{w_tag('color')}")]
+                self.assertIn("FF0000", rem_colors)
+                self.assertIn("1F4E79", rem_colors)
 
             # Test TemplateStore persistence
             store = TemplateStore(td / "store")
@@ -235,11 +257,17 @@ class TestGoldenDocuments(unittest.TestCase):
             self.assertEqual(result.stats["media_copied"], 4)
             self.assertEqual(result.stats["hyperlinks_remapped"], 155)
 
+            self.assertGreater(result.stats["colors_cleaned"], 500)
             with zipfile.ZipFile(out_path) as zf:
                 root = ET.fromstring(zf.read("word/document.xml"))
                 self.assertEqual(len(root.findall(f".//{w_tag('bookmarkStart')}")), 239)
                 self.assertEqual(len(root.findall(f".//{w_tag('drawing')}")), 5)
                 self.assertEqual(len(root.findall(f".//{w_tag('hyperlink')}")), 607)
+                # Under default font_color_mode='template_all', zero direct <w:color> tags remain outside the template cover table
+                body_el = root.find(w_tag("body"))
+                assert body_el is not None
+                non_cover_colors = [c for ch in list(body_el)[1:] for c in ch.findall(f".//{w_tag('color')}")]
+                self.assertEqual(non_cover_colors, [])
 
 
 if __name__ == "__main__":

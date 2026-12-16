@@ -74,7 +74,8 @@ def _cmd_format(args: argparse.Namespace) -> int:
         table_mode="strict" if args.strict_tables else "adaptive",
         table_header_shading="preserve" if args.keep_table_shading else "template",
         caption_style_mode="keep_bold" if args.keep_bold_captions else "template",
-        hyperlink_style_mode="preserve" if args.keep_hyperlink_color else "template",
+        font_color_mode=args.font_color,
+        hyperlink_style_mode="black" if args.hyperlink_black else ("preserve" if args.keep_hyperlink_color else "template"),
         bibliography_font_mode="compact_9pt" if args.compact_bib else "template",
     )
     plan = build_mapping_plan(prof, args.target, opts)
@@ -161,6 +162,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmt.add_argument("--strict-tables", action="store_true", help="严格按模板表格字号（12pt）")
     p_fmt.add_argument("--keep-table-shading", action="store_true", help="保留原表头浅蓝底纹")
     p_fmt.add_argument("--keep-bold-captions", action="store_true", help="图题/表题保留黑体加粗 10.5pt")
+    p_fmt.add_argument(
+        "--font-color",
+        choices=["template_all", "template_smart", "preserve"],
+        default="template_all",
+        help="字体颜色策略：template_all(默认全部按模板统一为黑，含上标引用) / template_smart(保留局部强调与上标色) / preserve",
+    )
+    p_fmt.add_argument("--hyperlink-black", action="store_true", help="外部超链接也统一为黑色无下划线")
     p_fmt.add_argument("--keep-hyperlink-color", action="store_true", help="保留原超链接颜色")
     p_fmt.add_argument("--compact-bib", action="store_true", help="参考文献使用紧凑 9pt 字号")
     p_fmt.add_argument("--json", action="store_true", help="输出 JSON")
