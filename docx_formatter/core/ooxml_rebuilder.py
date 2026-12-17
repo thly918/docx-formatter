@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from .doc_analyzer import is_toc_content_control, is_toc_title_text
 from .inline_cleaner import (
     HEADING_PREFIX_RE,
     ORDERED_LIST_PREFIX_RE,
@@ -27,6 +28,7 @@ from .schema import (
     ElementInfo,
     FormatOptions,
     FormatResult,
+    LintIssue,
     MappingPlan,
     Role,
     TemplateProfile,
@@ -643,8 +645,8 @@ def _ensure_toc_styles(
 ) -> Tuple[str, Dict[int, str], bool]:
     """Return (title_style_id, {level: toc_style_id}, template_defined).
 
-    If the template defines its own `toc 1`, the template's TOC styles win and are used as-is.
-    Otherwise the user-confirmed defaults are (re)defined in the output styles.xml:
+    If the template defines its own `toc 1`, keep its TOC styles and fill missing levels.
+    The defaults in the output styles.xml are:
       - TOC Heading: 黑体 三号 加粗 居中 段前段后 12 磅，不编号、大纲级别=正文
       - toc 1/2/3:   宋体 + Times New Roman 小四、1.5 倍行距、纯黑、点状前导符右对齐页码；
                      目录 1 顶格加粗，目录 2 左缩进 1 字符，目录 3 左缩进 2 字符
@@ -664,42 +666,41 @@ def _ensure_toc_styles(
     def _fonts(ea: str) -> ET.Element:
         return _el("rFonts", ascii="Times New Roman", eastAsia=ea, hAnsi="Times New Roman", cs="Times New Roman")
 
-    if template_defined:
-        for lvl in (1, 2, 3):
-            st = _style_by_name(styles_root, f"toc {lvl}")
-            if st is not None:
-                toc_sids[lvl] = st.get(w_tag("styleId")) or ""
-    else:
-        for lvl in (1, 2, 3):
-            sid = _replace_or_new(f"toc {lvl}", f"TOC{lvl}")
-            tabs = _el("tabs")
-            tabs.append(_el("tab", val="right", leader="dot", pos=str(text_width)))
-            indent_chars = (lvl - 1) * 100
-            rpr: List[ET.Element] = [_fonts("宋体")]
-            if lvl == 1:
-                rpr += [_el("b"), _el("bCs")]
-            rpr += [_el("color", val="000000"), _el("sz", val="24"), _el("szCs", val="24")]
-            styles_root.append(
-                _make_para_style(
-                    sid,
-                    f"toc {lvl}",
-                    normal_sid,
-                    ppr_children=[
-                        tabs,
-                        _el("spacing", before="0", after="0", line="360", lineRule="auto"),
-                        _el(
-                            "ind",
-                            left=str(indent_chars * 24 // 10),
-                            leftChars=str(indent_chars),
-                            firstLine="0",
-                            firstLineChars="0",
-                        ),
-                        _el("jc", val="left"),
-                    ],
-                    rpr_children=rpr,
-                )
-            )
+    for lvl in (1, 2, 3):
+        name = f"toc {lvl}"
+        existing = _style_by_name(styles_root, name) if template_defined else None
+        if existing is not None and (sid := existing.get(w_tag("styleId"))):
             toc_sids[lvl] = sid
+            continue
+        sid = _replace_or_new(name, f"TOC{lvl}")
+        tabs = _el("tabs")
+        tabs.append(_el("tab", val="right", leader="dot", pos=str(text_width)))
+        indent_chars = (lvl - 1) * 100
+        rpr: List[ET.Element] = [_fonts("宋体")]
+        if lvl == 1:
+            rpr += [_el("b"), _el("bCs")]
+        rpr += [_el("color", val="000000"), _el("sz", val="24"), _el("szCs", val="24")]
+        styles_root.append(
+            _make_para_style(
+                sid,
+                name,
+                normal_sid,
+                ppr_children=[
+                    tabs,
+                    _el("spacing", before="0", after="0", line="360", lineRule="auto"),
+                    _el(
+                        "ind",
+                        left=str(indent_chars * 24 // 10),
+                        leftChars=str(indent_chars),
+                        firstLine="0",
+                        firstLineChars="0",
+                    ),
+                    _el("jc", val="left"),
+                ],
+                rpr_children=rpr,
+            )
+        )
+        toc_sids[lvl] = sid
 
     title_st = _style_by_name(styles_root, "TOC Heading")
     if title_st is not None and template_defined:
@@ -1076,20 +1077,21 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
             ln = local_name(c.tag)
             if ln in ("p", "tbl"):
                 _pt_seen += 1
-            elif ln == "sdt" and sdt_toc_node is None:
-                instr = "".join(t.text or "" for t in c.iter(w_tag("instrText")))
-                if re.search(r"(?:^|\s)TOC(?:\s|$)", instr, re.IGNORECASE):
-                    sdt_toc_node = clone_el(c)
-                    sdt_toc_anchor = _pt_seen
+            elif sdt_toc_node is None and is_toc_content_control(c):
+                sdt_toc_node = clone_el(c)
+                sdt_toc_anchor = _pt_seen
 
         toc_mode = options.toc_mode
         has_toc_roles = any(r in _TOC_ROLES for _, r, _ in selected_pairs)
         has_source_toc = has_toc_roles or sdt_toc_node is not None
         generate_toc = (toc_mode == "rebuild" and has_source_toc) or toc_mode == "auto_insert"
-        toc_title_text = next(
-            (ei.text.strip() for ei, r, _ in selected_pairs if r == Role.TOC_TITLE and ei.text.strip()),
-            _DEFAULT_TOC_TITLE,
-        )
+        toc_title_text = next((ei.text.strip() for ei, r, _ in selected_pairs if r == Role.TOC_TITLE), "")
+        if not toc_title_text and sdt_toc_node is not None:
+            toc_title_text = next(
+                (text for p in sdt_toc_node.iter(w_tag("p")) if is_toc_title_text(text := get_text(p).strip())),
+                "",
+            )
+        toc_title_text = toc_title_text or _DEFAULT_TOC_TITLE
         toc_emitted = False
         toc_insert_index = -1
         toc_split_sections = False
@@ -1619,18 +1621,25 @@ def rebuild_document(plan: MappingPlan, output_path: str) -> FormatResult:
                 z_out.writestr(extra_name, extra_data)
 
     # Fill TOC page numbers without the "update fields?" prompt (needs local Word/WPS)
+    toc_warning = None
     if generate_toc:
-        refreshed, refresh_msg = (False, "已关闭后台刷新")
         if options.refresh_toc_with_word:
             from .toc_refresh import refresh_toc_page_numbers
 
             refreshed, refresh_msg = refresh_toc_page_numbers(out_path)
-        if refreshed:
-            fixes.append(refresh_msg)
+            if refreshed:
+                fixes.append(refresh_msg)
+            else:
+                toc_warning = LintIssue(
+                    "warning", "TOC_UPDATE_REQUIRED",
+                    f"目录页码未自动填充（{refresh_msg}）：请在 Word 中右键目录 →「更新域」→「更新整个目录」",
+                )
         else:
-            fixes.append(f"目录页码未自动填充（{refresh_msg}）：请在 Word 中右键目录 →「更新域」→「只更新页码」")
+            fixes.append("目录页码未自动填充（已关闭后台刷新）：请在 Word 中右键目录 →「更新域」→「只更新页码」")
 
     lint_issues = lint_document(str(out_path), profile)
+    if toc_warning is not None:
+        lint_issues.append(toc_warning)
     return FormatResult(
         output_path=str(out_path),
         stats=stats,

@@ -73,10 +73,15 @@ QTabBar::tab:selected {
 """
 
 
+def _default_output_path(source_path: str) -> str:
+    source = Path(source_path)
+    return str(source.with_name(f"{source.stem}-已按模板格式化.docx"))
+
+
 def launch_app(store_dir: Optional[str] = None) -> int:
     """Initialize Qt6 and show the main desktop window."""
     try:
-        from PySide6.QtCore import Qt, QThread, Signal
+        from PySide6.QtCore import Qt, QThread, Signal, Slot
         from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont
         from PySide6.QtWidgets import (
             QApplication,
@@ -113,7 +118,7 @@ def launch_app(store_dir: Optional[str] = None) -> int:
     from .preview_panel import PreviewPanel
 
     class _AnalyzeWorker(QThread):
-        finished = Signal(object, str)
+        completed = Signal(object, str)
 
         def __init__(self, profile: TemplateProfile, target_path: str, options: FormatOptions) -> None:
             super().__init__()
@@ -124,9 +129,9 @@ def launch_app(store_dir: Optional[str] = None) -> int:
         def run(self) -> None:
             try:
                 plan = build_mapping_plan(self.profile, self.target_path, self.options)
-                self.finished.emit(plan, "")
+                self.completed.emit(plan, "")
             except Exception as exc:
-                self.finished.emit(None, str(exc))
+                self.completed.emit(None, str(exc))
 
     class _RebuildWorker(QThread):
         finished = Signal(object, str)
@@ -374,7 +379,7 @@ def launch_app(store_dir: Optional[str] = None) -> int:
 
             self.btn_reanalyze = QPushButton("按当前策略重新识别")
             self.btn_reanalyze.setEnabled(False)
-            self.btn_reanalyze.clicked.connect(lambda: self._load_target_doc(self._target_path))
+            self.btn_reanalyze.clicked.connect(self._reanalyze_target_doc)
             row.addWidget(self.btn_reanalyze)
             pick_layout.addLayout(row)
             layout.addWidget(pick_box)
@@ -500,7 +505,7 @@ def launch_app(store_dir: Optional[str] = None) -> int:
             self.txt_tpl_detail.setPlainText("\n".join(detail_lines))
 
             if self._target_path:
-                self._load_target_doc(self._target_path)
+                self._reanalyze_target_doc()
 
         def _browse_target_doc(self) -> None:
             fpath, _ = QFileDialog.getOpenFileName(
@@ -509,7 +514,10 @@ def launch_app(store_dir: Optional[str] = None) -> int:
             if fpath:
                 self._load_target_doc(fpath)
 
-        def _load_target_doc(self, fpath: str) -> None:
+        def _reanalyze_target_doc(self) -> None:
+            self._load_target_doc(self._target_path, preserve_output=True)
+
+        def _load_target_doc(self, fpath: str, *, preserve_output: bool = False) -> None:
             if not fpath:
                 return
             if not self._active_template:
@@ -517,26 +525,33 @@ def launch_app(store_dir: Optional[str] = None) -> int:
                 return
             self._target_path = fpath
             self.edit_target_path.setText(fpath)
-            p = Path(fpath)
-            if not self.edit_output_path.text().strip():
-                self.edit_output_path.setText(str(p.with_name(f"{p.stem}_已按模板格式化.docx")))
+            if not preserve_output or not self.edit_output_path.text().strip():
+                self.edit_output_path.setText(_default_output_path(fpath))
 
+            self.mapping_panel.set_plan(None)
             self.btn_generate.setEnabled(False)
             self.btn_reanalyze.setEnabled(False)
             self.statusBar().showMessage("正在识别目标文档样式与封面槽位...")
 
-            self._analyze_worker = _AnalyzeWorker(self._active_template, fpath, self._collect_options())
-            self._analyze_worker.finished.connect(self._on_analyze_finished)
-            self._analyze_worker.start()
+            worker = _AnalyzeWorker(self._active_template, fpath, self._collect_options())
+            worker.setParent(self)
+            worker.completed.connect(self._on_analyze_finished)
+            worker.finished.connect(worker.deleteLater)
+            self._analyze_worker = worker
+            worker.start()
 
+        @Slot(object, str)
         def _on_analyze_finished(self, plan: Optional[MappingPlan], err: str) -> None:
+            if self.sender() is not self._analyze_worker:
+                return
+            self._analyze_worker = None
             self.btn_reanalyze.setEnabled(bool(self._target_path))
             if err or plan is None:
                 QMessageBox.critical(self, "文档分析失败", err or "未知错误")
                 self.statusBar().showMessage("文档分析失败")
                 return
             self.mapping_panel.set_plan(plan)
-            self.btn_generate.setEnabled(True)
+            self.btn_generate.setEnabled(self._rebuild_worker is None)
             self.statusBar().showMessage(
                 f"识别完成：共 {len(plan.elements)} 个文档块，聚类为 {len(plan.groups)} 个样式组，请确认映射后生成。"
             )
@@ -550,6 +565,8 @@ def launch_app(store_dir: Optional[str] = None) -> int:
                 self.edit_output_path.setText(dst)
 
         def _run_rebuild(self) -> None:
+            if self._analyze_worker is not None or self._rebuild_worker is not None:
+                return
             plan = self.mapping_panel.get_plan()
             if plan is None:
                 QMessageBox.warning(self, "缺少映射方案", "请先导入并分析目标文档。")
@@ -557,8 +574,7 @@ def launch_app(store_dir: Optional[str] = None) -> int:
             plan.options = self._collect_options()
             out_path = self.edit_output_path.text().strip()
             if not out_path:
-                p = Path(plan.target_path)
-                out_path = str(p.with_name(f"{p.stem}_已按模板格式化.docx"))
+                out_path = _default_output_path(plan.target_path)
                 self.edit_output_path.setText(out_path)
 
             self.btn_generate.setEnabled(False)
@@ -569,14 +585,20 @@ def launch_app(store_dir: Optional[str] = None) -> int:
             self._rebuild_worker.start()
 
         def _on_rebuild_finished(self, result: Optional[FormatResult], err: str) -> None:
-            self.btn_generate.setEnabled(True)
+            worker = self._rebuild_worker
+            assert worker is not None
+            worker.wait()
+            self._rebuild_worker = None
+            plan = self.mapping_panel.get_plan()
+            self.btn_generate.setEnabled(self._analyze_worker is None and plan is not None)
             if err or result is None:
                 QMessageBox.critical(self, "格式化失败", err or "未知错误")
                 self.statusBar().showMessage("格式化失败")
                 return
             self.preview_panel.set_result(result)
-            self.tabs.setCurrentIndex(2)
-            self.statusBar().showMessage(f"格式化完成：{result.output_path}")
+            if plan is worker.plan:
+                self.tabs.setCurrentIndex(2)
+                self.statusBar().showMessage(f"格式化完成：{result.output_path}")
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")

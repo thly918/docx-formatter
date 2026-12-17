@@ -62,41 +62,33 @@ def _is_toc_instr(instr: str) -> bool:
     return bool(parts) and parts[0].upper() == "TOC"
 
 
-def find_toc_field_paragraphs(children: List[ET.Element]) -> set:
-    """Return indices of top-level paragraphs lying inside a (possibly multi-paragraph) TOC field.
-
-    Tracks complex-field nesting (fldChar begin/separate/end + instrText) across paragraphs so
-    the begin/end-only boundary paragraphs are recognized too.
-    """
-    hits: set = set()
-    stack: List[str] = []
-
-    def _stack_has_toc() -> bool:
-        return any(_is_toc_instr(s) for s in stack)
-
+def find_toc_field_paragraphs(children: List[ET.Element]) -> set[int]:
+    """Return the full paragraph range of each complete top-level TOC field."""
+    hits: set[int] = set()
+    stack: List[Tuple[int, List[str]]] = []
     for idx, ch in enumerate(children):
-        if local_name(ch.tag) != "p":
+        if ch.tag != w_tag("p"):
+            stack.clear()
             continue
-        hit = _stack_has_toc()
         for node in ch.iter():
             ln = local_name(node.tag)
             if ln == "fldChar":
                 ftype = node.get(w_tag("fldCharType"))
                 if ftype == "begin":
-                    stack.append("")
+                    stack.append((idx, []))
                 elif ftype == "end" and stack:
-                    if _stack_has_toc():
-                        hit = True
-                    stack.pop()
+                    first, instruction = stack.pop()
+                    if not stack and _is_toc_instr("".join(instruction)):
+                        hits.update(range(first, idx + 1))
             elif ln == "instrText" and stack:
-                stack[-1] += node.text or ""
-                if _stack_has_toc():
-                    hit = True
-            elif ln == "fldSimple" and _is_toc_instr(node.get(w_tag("instr")) or ""):
-                hit = True
-        if hit:
-            hits.add(idx)
+                stack[-1][1].append(node.text or "")
+            elif ln == "fldSimple" and not stack and _is_toc_instr(node.get(w_tag("instr"), "")):
+                hits.add(idx)
     return hits
+
+
+def is_toc_content_control(node: ET.Element) -> bool:
+    return node.tag == w_tag("sdt") and bool(find_toc_field_paragraphs(list(node.iter(w_tag("p")))))
 
 
 def _style_toc_level(style_info: Optional[Dict[str, Any]]) -> Optional[int]:
@@ -173,6 +165,7 @@ def _detect_cover_zone(
     children: List[ET.Element],
     styles: Dict[str, Dict[str, Any]],
     default_sz: int,
+    first_toc_index: int,
 ) -> Tuple[int, CoverSlots]:
     """Identify target document cover zone (if present) and extract structured CoverSlots."""
     slots = CoverSlots()
@@ -190,16 +183,19 @@ def _detect_cover_zone(
                     if t:
                         raw_lines.append(t)
             end_idx = 0
-            if len(children) > 1 and local_name(children[1].tag) == "p":
+            if first_toc_index > 1 and len(children) > 1 and local_name(children[1].tag) == "p":
                 if has_page_break(children[1]) and not get_text(children[1]).strip():
                     end_idx = 1
             _populate_cover_slots(slots, raw_lines, [(t, default_sz, False, "center") for t in raw_lines])
             slots.detected_end_index = end_idx
             return end_idx, slots
 
-    # Case 2: Leading paragraphs before an explicit page break or first Heading 1
+    # Case 2: Leading paragraphs before a page break, heading, or TOC.
     candidate_end = -1
     for idx, ch in enumerate(children[:35]):
+        if idx == first_toc_index:
+            candidate_end = idx - 1
+            break
         if local_name(ch.tag) != "p":
             break
         sid = get_p_style(ch)
@@ -323,26 +319,35 @@ def analyze_document(
             raise ValueError("Invalid target docx: missing w:body")
 
     default_sz = int(doc_defaults.get("sz", 24))
-    children = [c for c in list(body) if local_name(c.tag) in ("p", "tbl")]
-    cover_end_idx, cover_slots = _detect_cover_zone(children, styles, default_sz)
+    children: List[ET.Element] = []
+    sdt_toc_index = None
+    for child in body:
+        if local_name(child.tag) in ("p", "tbl"):
+            children.append(child)
+        elif sdt_toc_index is None and is_toc_content_control(child):
+            sdt_toc_index = len(children)
     toc_field_paras = find_toc_field_paragraphs(children)
-    has_sdt_toc = any(
-        local_name(c.tag) == "sdt" and any(_is_toc_instr(t.text or "") for t in c.iter(w_tag("instrText")))
-        for c in list(body)
+    first_toc_title = next(
+        (i for i, ch in enumerate(children[:35]) if ch.tag == w_tag("p") and is_toc_title_text(get_text(ch))),
+        len(children),
     )
+    first_toc_index = min(first_toc_title, min(toc_field_paras, default=len(children)))
+    if sdt_toc_index is not None:
+        first_toc_index = min(first_toc_index, sdt_toc_index)
+    cover_end_idx, cover_slots = _detect_cover_zone(children, styles, default_sz, first_toc_index)
 
     # Pre-scan manual list runs to require >=2 consecutive items for ordered Chinese/Arabic prefixes
     manual_list_kind: Dict[int, str] = {}
     i = max(cover_end_idx + 1, 0)
     while i < len(children):
         ch = children[i]
-        if local_name(ch.tag) != "p":
+        if i in toc_field_paras or local_name(ch.tag) != "p":
             i += 1
             continue
         kind = _detect_manual_list_type(get_text(ch))
         if kind:
             j = i + 1
-            while j < len(children) and local_name(children[j].tag) == "p":
+            while j < len(children) and j not in toc_field_paras and local_name(children[j].tag) == "p":
                 if _detect_manual_list_type(get_text(children[j])) == kind:
                     j += 1
                 else:
@@ -785,6 +790,8 @@ def analyze_document(
         "landscape_sections": landscape_sections,
         "default_sz": default_sz,
         "cover_detected": cover_end_idx >= 0,
-        "has_toc": has_sdt_toc or any(e.detected_role in (Role.TOC_TITLE, Role.TOC_ENTRY) for e in elements),
+        "has_toc": sdt_toc_index is not None or any(
+            e.detected_role in (Role.TOC_TITLE, Role.TOC_ENTRY) for e in elements
+        ),
     }
     return elements, cover_slots, doc_meta

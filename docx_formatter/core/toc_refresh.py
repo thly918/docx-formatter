@@ -42,9 +42,19 @@ def refresh_toc_page_numbers(docx_path: str | Path) -> Tuple[bool, str]:
                 except Exception:
                     pass
                 doc = app.Documents.Open(path, ReadOnly=False, AddToRecentFiles=False)
-                count = int(doc.TablesOfContents.Count)
+                contents = doc.TablesOfContents
+                count = int(contents.Count)
+                if not count:
+                    errors.append(f"{prog_id}: 未识别到可更新的目录域")
+                    continue
                 for i in range(1, count + 1):
-                    doc.TablesOfContents.Item(i).Update()
+                    toc = contents.Item(i)
+                    toc.RightAlignPageNumbers = True
+                    toc.TabLeader = 1  # wdTabLeaderDots
+                    toc.Update()
+                doc.Repaginate()
+                for i in range(1, count + 1):
+                    contents.Item(i).UpdatePageNumbers()
                 doc.Save()
                 return True, f"已在后台调用 {prog_id} 刷新 {count} 个目录的页码"
             except Exception as exc:

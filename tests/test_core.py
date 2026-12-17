@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from docx_formatter.cli import main as cli_main
 from docx_formatter.core import (
@@ -219,9 +220,10 @@ class TestSyntheticPipeline(unittest.TestCase):
             '<w:p><w:r><w:t>正文二。</w:t></w:r></w:p>'
         )
         with_toc = (
-            '<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>目 录</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>目 录</w:t></w:r></w:p>'
+            + "<w:p>" + _fld("begin") + '<w:r><w:instrText>TO</w:instrText></w:r></w:p>'
             + toc_entry.format(
-                pre=_fld("begin") + '<w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r>' + _fld("separate"),
+                pre='<w:r><w:instrText xml:space="preserve">C \\o "1-3" \\h \\z \\u </w:instrText></w:r>' + _fld("separate"),
                 text="1 第一章",
                 page="1",
             )
@@ -243,7 +245,8 @@ class TestSyntheticPipeline(unittest.TestCase):
             plan = build_mapping_plan(prof, str(tgt_path), FormatOptions(refresh_toc_with_word=False))
             roles = [plan.resolve_role(e.body_index) for e in plan.elements]
             self.assertEqual(roles[0], Role.TOC_TITLE)
-            self.assertEqual(roles[1:5], [Role.TOC_ENTRY] * 4)
+            self.assertEqual(roles[1:6], [Role.TOC_ENTRY] * 5)
+            self.assertEqual(roles[6], Role.HEADING_1)
             self.assertNotIn(Role.LIST_ORDERED_1, roles)
 
             out = td / "out.docx"
@@ -303,6 +306,50 @@ class TestSyntheticPipeline(unittest.TestCase):
             abody = aroot.find(w_tag("body"))
             assert abody is not None
             self.assertEqual(get_text(abody.findall(w_tag("p"))[0]), "目 录")
+
+    def test_toc_content_control_preserves_position_and_fills_missing_styles(self) -> None:
+        template_styles = _SYNTH_STYLES.replace(
+            '</w:styles>',
+            '<w:style w:type="paragraph" w:styleId="CustomToc1"><w:name w:val="toc 1"/></w:style></w:styles>',
+        )
+        before_toc = '<w:p><w:r><w:t>正文开头。</w:t></w:r></w:p>'
+        source_toc = (
+            '<w:sdt><w:sdtContent><w:p><w:r><w:t>Contents</w:t></w:r></w:p>'
+            '<w:p><w:fldSimple w:instr="TOC \\o &quot;1-3&quot;">'
+            '<w:r><w:t>旧目录内容</w:t></w:r></w:fldSimple></w:p></w:sdtContent></w:sdt>'
+        )
+        headings = (
+            '<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>章</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="H2"/></w:pPr><w:r><w:t>节</w:t></w:r></w:p>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl, target, out = (Path(tmp) / name for name in ("tpl.docx", "target.docx", "out.docx"))
+            _make_minimal_docx(tpl, headings, template_styles, _SYNTH_NUMBERING)
+            _make_minimal_docx(target, before_toc + source_toc + headings, _SYNTH_STYLES, _SYNTH_NUMBERING)
+            plan = build_mapping_plan(profile_template(str(tpl)), str(target), FormatOptions())
+            with patch("docx_formatter.core.toc_refresh.refresh_toc_page_numbers", return_value=(False, "不可用")):
+                result = rebuild_document(plan, str(out))
+            self.assertEqual([(issue.severity, issue.code) for issue in result.lint_issues],
+                             [("warning", "TOC_UPDATE_REQUIRED")])
+            self.assertEqual(result.stats["toc_entries"], 2)
+            with zipfile.ZipFile(out) as zf:
+                root = ET.fromstring(zf.read("word/document.xml"))
+                styles = ET.fromstring(zf.read("word/styles.xml"))
+
+        body = root.find(w_tag("body"))
+        paras = body.findall(w_tag("p"))
+        self.assertEqual([get_text(p).strip() for p in paras], ["正文开头。", "Contents", "1 章", "1.1 节", "章", "节"])
+        toc_styles = {
+            style.find(w_tag("name")).get(w_tag("val")): style.get(w_tag("styleId"))
+            for style in styles.findall(w_tag("style"))
+        }
+        self.assertEqual(toc_styles["toc 1"], "CustomToc1")
+        self.assertIn("toc 3", toc_styles)
+        for para, level in zip(paras[2:4], (1, 2)):
+            ppr = para.find(w_tag("pPr"))
+            self.assertEqual(ppr.find(w_tag("pStyle")).get(w_tag("val")), toc_styles[f"toc {level}"])
+            tab = ppr.find(f"{w_tag('tabs')}/{w_tag('tab')}")
+            self.assertEqual((tab.get(w_tag("val")), tab.get(w_tag("leader"))), ("right", "dot"))
 
     def test_all_python_modules_compile(self) -> None:
         """Ensure all engine + PySide6 UI modules have valid Python syntax."""
